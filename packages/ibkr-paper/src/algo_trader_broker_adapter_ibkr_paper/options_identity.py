@@ -25,11 +25,38 @@ def pending_identity(event):
         raise BrokerContractError('IB pending identity needs intact native evidence') from exc
 
 
+def inactive_identity(event):
+    if event.source != 'IB_OPTION_CALLBACK':
+        return None
+    try:
+        return _inactive_identity(event, native_json(event.raw_payload))
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BrokerContractError('IB inactive identity needs intact native evidence') from exc
+
+
+def _inactive_identity(event, value):
+    kind = value.get('kind')
+    state = value.get('state') or {}
+    if kind not in {'openOrder', 'orderStatus', 'completedOrder'} or state.get('status') != 'Inactive':
+        return None
+    order = value['order']
+    check(value['contract']['secType'] in {'OPT', 'BAG'} and not order['whatIf'],
+          'Inactive identity must identify a submitted option order')
+    if kind == 'orderStatus':
+        check(all(type(state[key]) is int and state[key] == order[key] for key in ('orderId', 'clientId', 'permId')),
+              'Inactive status differs from its original API order')
+    # Inactive is neither an execution nor a final cancellation. Retain the order
+    # identity and let the actual executions and final statuses drive the display.
+    return _order_identity(event, order, value.get('native_account_ref'))
+
+
 def _pending_identity(event):
     if event.source not in {'IB_OPTION_CALLBACK','IB_OPTION_SUBMISSION'}:
         return None
     value=native_json(event.raw_payload)
     if event.source=='IB_OPTION_CALLBACK':
+        if (value.get('state') or {}).get('status') == 'Inactive':
+            return _inactive_identity(event, value)
         if value.get('kind') not in {'openOrder','orderStatus'} or value.get('state',{}).get('status') not in {'ApiPending','PendingSubmit'}:
             return None
         native=value['order']
@@ -59,9 +86,13 @@ def _pending_identity(event):
         native=value['order']
         if observations and outcome.parent_order_ref is not None:
             native={**native,'permId':int(outcome.parent_order_ref)}
+    return _order_identity(event, native, value.get('native_account_ref'))
+
+
+def _order_identity(event, native, native_account):
     account=native.get('account')
-    check(native_account_is_exact(account) and account==value.get('native_account_ref'),
-          'Pending identity differs from its actual account')
+    check(native_account_is_exact(account) and account==native_account,
+          'Order identity differs from its actual account')
     client,order,reference=native.get('clientId'),native.get('orderId'),native.get('orderRef')
     check(type(client) is int and client>=0 and type(order) is int and order>0 and
           type(reference) is str and re.fullmatch(r'atiopt_[0-9a-f]{40}',reference) is not None,

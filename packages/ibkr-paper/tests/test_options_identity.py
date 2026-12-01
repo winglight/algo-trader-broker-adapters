@@ -47,6 +47,29 @@ def test_other_callbacks_do_not_acquire_pending_identity_and_duplicate_fields_ar
     with pytest.raises(BrokerContractError):native.pending_identity(replace(original,raw_payload=b'{"kind":1,"kind":2}'))
 
 
+@pytest.mark.parametrize('kind', ['openOrder', 'orderStatus'])
+def test_inactive_callback_retains_exact_identity_without_financial_status(kind):
+    original = event(environment='live', account='U12345')
+    wire = json.loads(original.raw_payload)
+    wire.update(kind=kind, contract={'secType': 'OPT'})
+    wire['order'].update(permId=123, whatIf=False)
+    wire['state'].update(status='Inactive', orderId=2390, clientId=1, permId=123, filled=2)
+    callback = replace(original, raw_payload=json.dumps(wire).encode())
+    notice = native.pending_identity(callback)
+    assert notice == native.inactive_identity(callback)
+    assert notice.order_id == '123' and not hasattr(notice, 'status') and not hasattr(notice, 'filled')
+
+
+def test_inactive_callback_cannot_link_another_api_order():
+    original = event()
+    wire = json.loads(original.raw_payload)
+    wire.update(contract={'secType': 'OPT'})
+    wire['order'].update(permId=123, whatIf=False)
+    wire['state'].update(status='Inactive', orderId=2391, clientId=1, permId=123)
+    with pytest.raises(BrokerContractError):
+        native.inactive_identity(replace(original, raw_payload=json.dumps(wire).encode()))
+
+
 def test_empty_submission_outcome_retains_prepared_identity_without_acknowledging():
     original=event()
     value=json.loads(original.raw_payload)
