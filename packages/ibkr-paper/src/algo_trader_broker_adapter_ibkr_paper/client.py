@@ -2649,7 +2649,7 @@ class IBAsyncClient:
         contract = _require_contract(contract)
 
         queue: asyncio.Queue[
-            TickByTickBidAsk | TickByTickLast | TickByTickMidPoint
+            TickByTickBidAsk | TickByTickLast | TickByTickMidPoint | Exception
         ] = asyncio.Queue(self._settings.market_data_queue_size)
         ib = await self.ensure_connected()
         loop = self._loop or asyncio.get_running_loop()
@@ -2670,11 +2670,41 @@ class IBAsyncClient:
         reference_ticker = _resolve_reference_ticker(ib, contract, ticker)
         pending_event = getattr(ib, "pendingTickersEvent", None)
 
+        terminal = False
+        disconnected = getattr(ib, "disconnectedEvent", None)
+
+        def offer(value) -> None:
+            nonlocal terminal
+            if terminal:
+                return
+            if queue.full() or isinstance(value, Exception):
+                terminal = True
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(value if isinstance(value, Exception)
+                                 else IBMarketDataError("Tick stream overflow; continuity lost"))
+                return
+            queue.put_nowait(value)
+
+        def connection_lost(*_args) -> None:
+            loop.call_soon_threadsafe(offer, IBConnectionError("Tick stream disconnected"))
+
+        if disconnected is not None:
+            disconnected += connection_lost
+
+        previous_native_batch = ()
+
         def emit_from(source: Any) -> None:
-            for tick in getattr(source, "tickByTicks", []) or []:
+            nonlocal previous_native_batch
+            current = tuple(getattr(source, "tickByTicks", []) or ())
+            seen = {id(tick) for tick in previous_native_batch}
+            previous_native_batch = current
+            for tick in current:
+                if id(tick) in seen:
+                    continue
                 payload = _build_tick_by_tick(tick)
                 if payload is not None:
-                    loop.call_soon_threadsafe(_queue_offer, queue, payload)
+                    loop.call_soon_threadsafe(offer, payload)
 
         def handle_update(_ticker: Any) -> None:
             emit_from(_ticker)
@@ -2695,8 +2725,13 @@ class IBAsyncClient:
 
         try:
             while True:
-                yield await queue.get()
+                value = await queue.get()
+                if isinstance(value, Exception):
+                    raise value
+                yield value
         finally:
+            if disconnected is not None:
+                disconnected -= connection_lost
             ticker.updateEvent -= handle_update  # type: ignore[attr-defined]
             if handle_pending is not None and pending_event is not None:
                 pending_event -= handle_pending  # type: ignore[attr-defined]

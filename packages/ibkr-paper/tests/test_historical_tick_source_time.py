@@ -95,3 +95,32 @@ async def test_canceled_native_read_releases_only_its_own_wrapper_request(monkey
     ib.wrapper.historicalTicksBidAsk(1000,[],True)
     assert ib.wrapper._futures=={900:other}
     ib.wrapper._endReq(900)
+
+
+@pytest.mark.asyncio
+async def test_tick_stream_reports_overflow_instead_of_replaying_a_partial_sequence(monkeypatch):
+    from eventkit import Event
+    from ib_async import Future
+    from algo_trader_broker_adapter_ibkr_paper.exceptions import IBMarketDataError
+
+    ticker = N(tickByTicks=[], updateEvent=Event("native-callback"))
+    ib = N(pendingTickersEvent=None, disconnectedEvent=Event("disconnected"),
+           reqTickByTickData=lambda *_: ticker, cancelTickByTickData=lambda *_: None)
+    client = IBAsyncClient(IBGatewaySettings(market_data_queue_size=1))
+
+    async def connected():
+        return ib
+
+    async def call(operation):
+        return operation(ib)
+
+    monkeypatch.setattr(client, "ensure_connected", connected)
+    monkeypatch.setattr(client, "_run_with_ib", call)
+    stream = client.stream_tick_by_tick_data(Future("MNQ", "202612", "CME"), tick_type="Last")
+    waiting = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0)
+    at = datetime(2026, 12, 1, 15, tzinfo=timezone.utc)
+    ticker.tickByTicks = [N(time=at, price=100, size=1), N(time=at, price=101, size=1)]
+    ticker.updateEvent.emit(ticker)
+    with pytest.raises(IBMarketDataError, match="continuity lost"):
+        await waiting
