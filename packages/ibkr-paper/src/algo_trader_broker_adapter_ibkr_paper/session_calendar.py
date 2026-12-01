@@ -29,7 +29,7 @@ def _local_boundary(value: str, day: str, zone: ZoneInfo) -> datetime:
     return local.astimezone(UTC)
 
 
-def parse_broker_session_windows(detail: Mapping[str, Any], *, session: str, symbol: str) -> list[dict[str, str]]:
+def parse_broker_session_windows(detail: Mapping[str, Any], *, session: str, symbol: str) -> list[dict[str, Any]]:
     """Parse IB-style explicit dated hours, including CLOSED/early-close rows."""
     if session not in {"RTH", "ETH"}:
         raise BrokerSessionCalendarError("BROKER_SESSION_SELECTION_MISSING")
@@ -45,7 +45,7 @@ def parse_broker_session_windows(detail: Mapping[str, Any], *, session: str, sym
     raw = detail.get("liquidHours" if session == "RTH" else "tradingHours")
     if not isinstance(raw, str) or not raw.strip():
         raise BrokerSessionCalendarError("BROKER_SESSION_HOURS_MISSING")
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, Any]] = []
     for segment in raw.split(";"):
         if not segment.strip():
             continue
@@ -65,13 +65,17 @@ def parse_broker_session_windows(detail: Mapping[str, Any], *, session: str, sym
             intervals.sort()
             if not intervals or any(a[1] > b[0] for a, b in zip(intervals, intervals[1:])):
                 raise BrokerSessionCalendarError("BROKER_SESSION_BOUNDARY_INVALID")
-            # Intraday trading pauses do not create a new overnight boundary.
             opened, closed = intervals[0][0], intervals[-1][1]
-            rows.append({"symbol": symbol.upper(), "date": day,
-                         "startTime": opened.isoformat(), "sessionOpen": opened.isoformat(),
-                         "sessionClose": closed.isoformat(), "session": session,
-                         "timezone": zone_name, "calendarSource": "broker_contract_details",
-                         "sessionProfile": "BROKER_LIQUID_HOURS" if session == "RTH" else "BROKER_TRADING_HOURS"})
+            row: dict[str, Any] = {
+                "symbol": symbol.upper(), "date": day, "startTime": opened.isoformat(),
+                "sessionOpen": opened.isoformat(), "sessionClose": closed.isoformat(), "session": session,
+                "timezone": zone_name, "calendarSource": "broker_contract_details",
+                "sessionProfile": "BROKER_LIQUID_HOURS" if session == "RTH" else "BROKER_TRADING_HOURS",
+            }
+            if any(left[1] < right[0] for left, right in zip(intervals, intervals[1:])):
+                row["matchingIntervals"] = [{"startTime": start.isoformat(), "endTime": end.isoformat()}
+                                            for start, end in intervals]
+            rows.append(row)
         except (ValueError, TypeError) as exc:
             if isinstance(exc, BrokerSessionCalendarError):
                 raise

@@ -30,6 +30,29 @@ def test_dst_uses_exchange_zone_not_fixed_utc():
     assert rows[1]["sessionOpen"].endswith("13:30:00+00:00")
 
 
+def test_cross_midnight_calendar_preserves_matching_pause_in_one_session():
+    from ati_shared_sdk.common.session_risk import session_calendar
+
+    data = detail(tradingHours="20261206:2100-20261207:0355,20261207:0400-20261207:2000")
+    rows = parse_broker_session_windows(data, session="ETH", symbol="QQQ")
+    assert len(rows) == 1
+    assert rows[0]["sessionOpen"] == "2026-12-07T02:00:00+00:00"
+    assert rows[0]["sessionClose"] == "2026-12-08T01:00:00+00:00"
+    calendar = session_calendar(rows, symbol="QQQ")
+    pause = datetime(2026, 12, 7, 8, 55, tzinfo=UTC)
+    resumed = datetime(2026, 12, 7, 9, tzinfo=UTC)
+    session = calendar.at(pause)
+    assert session is not None and calendar.at(resumed) is session
+    assert not session.is_matching(pause)
+    assert session.is_matching(resumed)
+
+
+def test_contiguous_matching_windows_keep_legacy_shape():
+    rows = parse_broker_session_windows(detail(tradingHours="20261207:0400-0930,0930-2000"),
+                                        session="ETH", symbol="QQQ")
+    assert "matchingIntervals" not in rows[0]
+
+
 @pytest.mark.parametrize("overrides", [
     {"timeZoneId": "EST"}, {"timeZoneId": "Unknown/Zone"}, {"liquidHours": ""},
     {"liquidHours": "20260308:0230-20260308:1600"},
