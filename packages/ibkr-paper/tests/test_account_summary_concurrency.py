@@ -27,7 +27,7 @@ def value(account, amount):
     return AccountValue(account, 'NetLiquidation', str(amount), 'USD', '')
 
 
-def test_native_daily_pnl_is_published_without_using_unset_or_model_values():
+def test_native_account_pnl_publishes_total_and_realized_samples_independently():
     ib = IB()
     client = client_for(ib)
     client._dispatch_account_summary = Mock()
@@ -37,15 +37,23 @@ def test_native_daily_pnl_is_published_without_using_unset_or_model_values():
                           realizedPnL=0, unrealizedPnL=213.37)
     ib.pnlEvent.emit(pnl)
     assert client._pnl_snapshots[('fixture-a', '')]['DailyPnL'] == -17.38
-    summary, = client._dispatch_account_summary.call_args.args[0]
-    assert (summary.account, summary.tag, summary.value) == ('fixture-a', 'DailyPnL', '-17.38')
+    summary = client._dispatch_account_summary.call_args.args[0]
+    assert [(item.account, item.tag, item.value) for item in summary] == [
+        ('fixture-a', 'DailyPnL', '-17.38'),
+        ('fixture-a', 'RealizedPnLToday', '0.0'),
+    ]
     pnl.modelCode = 'partial-model'
     ib.pnlEvent.emit(pnl)
     pnl.modelCode = ''
     pnl.dailyPnL = sys.float_info.max
+    pnl.realizedPnL = -280.0
     ib.pnlEvent.emit(pnl)
     assert client._pnl_snapshots[('fixture-a', '')]['DailyPnL'] is None
-    assert client._dispatch_account_summary.call_count == 1
+    realized, = client._dispatch_account_summary.call_args.args[0]
+    assert (realized.tag, realized.value) == ('RealizedPnLToday', '-280.0')
+    pnl.realizedPnL = sys.float_info.max
+    ib.pnlEvent.emit(pnl)
+    assert client._dispatch_account_summary.call_count == 2
 
 
 @pytest.mark.asyncio

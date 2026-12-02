@@ -1319,11 +1319,18 @@ class IBAsyncClient:
             snapshot = self._snapshot_from_pnl_object(pnl_obj)
             if snapshot is None:
                 return
-            daily_pnl = snapshot["DailyPnL"]
-            if account_value and not model_value and daily_pnl is not None:
-                self._dispatch_account_summary([
-                    AccountSummaryItem(account=account_value, tag="DailyPnL", value=str(daily_pnl), currency=None),
-                ])
+            if account_value and not model_value:
+                # Only native account PnL events establish a fresh realized sample.
+                summary = [
+                    AccountSummaryItem(account=account_value, tag=tag, value=str(value), currency=None)
+                    for tag, value in (
+                        ("DailyPnL", snapshot["DailyPnL"]),
+                        ("RealizedPnLToday", snapshot["RealizedPnL"]),
+                    )
+                    if value is not None and math.isfinite(value)
+                ]
+                if summary:
+                    self._dispatch_account_summary(summary)
             loop = self._loop
             if loop is not None and loop.is_running():
                 loop.call_soon_threadsafe(self._publish_pnl_snapshot, key, snapshot)
