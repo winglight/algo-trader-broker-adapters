@@ -1292,10 +1292,13 @@ class IBAsyncClient:
     @staticmethod
     def _snapshot_from_pnl_object(pnl_obj: Any) -> dict[str, float | None] | None:
         snapshot = {
+            "DailyPnL": _optional_float(getattr(pnl_obj, "dailyPnL", None)),
             "RealizedPnL": _optional_float(getattr(pnl_obj, "realizedPnL", None)),
             "UnrealizedPnL": _optional_float(getattr(pnl_obj, "unrealizedPnL", None)),
         }
-        if snapshot["RealizedPnL"] is None and snapshot["UnrealizedPnL"] is None:
+        # TWS uses the maximum double for an unavailable PnL field.
+        snapshot = {key: None if value == sys.float_info.max else value for key, value in snapshot.items()}
+        if all(value is None for value in snapshot.values()):
             return None
         return snapshot
 
@@ -1316,6 +1319,11 @@ class IBAsyncClient:
             snapshot = self._snapshot_from_pnl_object(pnl_obj)
             if snapshot is None:
                 return
+            daily_pnl = snapshot["DailyPnL"]
+            if account_value and not model_value and daily_pnl is not None:
+                self._dispatch_account_summary([
+                    AccountSummaryItem(account=account_value, tag="DailyPnL", value=str(daily_pnl), currency=None),
+                ])
             loop = self._loop
             if loop is not None and loop.is_running():
                 loop.call_soon_threadsafe(self._publish_pnl_snapshot, key, snapshot)

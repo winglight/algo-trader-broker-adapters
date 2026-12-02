@@ -1,12 +1,14 @@
 """Exercise ib_async's actual lazy summary cache without a broker connection."""
 import asyncio
+import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ib_async import Future, IB
-from ib_async.objects import AccountValue
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
+from ib_async import IB, Future
+from ib_async.objects import AccountValue
 
 
 def native():
@@ -23,6 +25,27 @@ def client_for(ib):
 
 def value(account, amount):
     return AccountValue(account, 'NetLiquidation', str(amount), 'USD', '')
+
+
+def test_native_daily_pnl_is_published_without_using_unset_or_model_values():
+    ib = IB()
+    client = client_for(ib)
+    client._dispatch_account_summary = Mock()
+    assert client._install_pnl_listener(ib)
+
+    pnl = SimpleNamespace(account='fixture-a', modelCode='', dailyPnL=-17.38,
+                          realizedPnL=0, unrealizedPnL=213.37)
+    ib.pnlEvent.emit(pnl)
+    assert client._pnl_snapshots[('fixture-a', '')]['DailyPnL'] == -17.38
+    summary, = client._dispatch_account_summary.call_args.args[0]
+    assert (summary.account, summary.tag, summary.value) == ('fixture-a', 'DailyPnL', '-17.38')
+    pnl.modelCode = 'partial-model'
+    ib.pnlEvent.emit(pnl)
+    pnl.modelCode = ''
+    pnl.dailyPnL = sys.float_info.max
+    ib.pnlEvent.emit(pnl)
+    assert client._pnl_snapshots[('fixture-a', '')]['DailyPnL'] is None
+    assert client._dispatch_account_summary.call_count == 1
 
 
 @pytest.mark.asyncio
