@@ -291,6 +291,7 @@ class IBOptionReads:
                 candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
                 offset, unresolved = (request.strike_page or 0) * request.limit, False
             contracts, bindings = [], []
+            unverified = 0
             keys = [
                 OptionContractKey(request.underlying, f"{expiry[:4]}-{expiry[4:6]}-{expiry[6:]}", right,
                                   strike, "USD", 100, "AMERICAN", "PHYSICAL", "STANDARD_100_SHARES")
@@ -301,23 +302,27 @@ class IBOptionReads:
             results = await asyncio.gather(*(self._catalog_details(
                 ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
             for key, details in zip(keys, results, strict=True):
+                if isinstance(details, TimeoutError) and request.strike_page is not None:
+                    unverified += 1
+                    continue
                 if isinstance(details, BaseException):
                     raise details
                 # IB's parameter cross-product includes nonexistent contracts.
                 if not details:
                     continue
                 if len(details) != 1:
-                    unresolved = True
+                    unverified += 1
                     continue
                 try:
                     contract = contract_from_details(details[0], request.underlying, under_id)
                     check(contract.key == key, "IB qualification changed requested economics")
                     binding=self._remember_contract(bound, details[0], contract)
                 except BrokerContractError:
-                    unresolved = True
+                    unverified += 1
                     continue
                 contracts.append(contract)
                 bindings.append(binding)
+            unresolved = unresolved or unverified > 0
             offset += request.limit
             cursor, next_strike_page = None, None
             if offset < len(candidates):
@@ -333,7 +338,8 @@ class IBOptionReads:
             return ContractPage(tuple(contracts), cursor, offset >= len(candidates) and not unresolved, now_wire(),
                                 bindings=tuple(bindings),
                                 checked_candidates=len(keys) if request.strike_center is not None else None,
-                                next_strike_page=next_strike_page)
+                                next_strike_page=next_strike_page,
+                                unverified_candidates=unverified if request.strike_page is not None else None)
 
         return await self._option_read(request, read)
 

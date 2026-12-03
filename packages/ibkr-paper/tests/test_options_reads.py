@@ -32,6 +32,7 @@ async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
     adapter = IBKRPaperAdapter({})
     chain_reads = []
     checked = []
+    recovered = False
     async def secdef(*args):
         chain_reads.append(args)
         return [OptionChain('SMART', '100', 'QQQ', '100',
@@ -44,6 +45,8 @@ async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
     async def details(_, key, *, foreground):
         assert foreground
         checked.append((key.expiry, key.strike, key.right))
+        if not recovered and (key.strike, key.right) == ('501', 'C'):
+            raise TimeoutError("contract verification timed out")
         return []
     monkeypatch.setattr(adapter, '_option_read', connection)
     monkeypatch.setattr(adapter, '_underlying', underlying)
@@ -55,9 +58,14 @@ async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
     by_strike = replace(query, expiry_to=query.expiry_from, strike_center='501', strike_page=0)
     first = await adapter.list_option_contracts(by_strike)
     assert first.checked_candidates == 4 and first.next_strike_page == 1 and first.next_cursor is None
+    assert first.unverified_candidates == 1
     assert checked == [('2026-11-25', strike, right) for strike in ('501','500') for right in ('C','P')]
-    await adapter.list_option_contracts(replace(by_strike, strike_page=1))
-    assert checked[4:] == [('2026-11-25', strike, right) for strike in ('503','510') for right in ('C','P')]
+    recovered = True
+    retry = await adapter.list_option_contracts(by_strike)
+    assert retry.unverified_candidates == 0
+    second = await adapter.list_option_contracts(replace(by_strike, strike_page=1))
+    assert second.unverified_candidates == 0
+    assert checked[8:] == [('2026-11-25', strike, right) for strike in ('503','510') for right in ('C','P')]
     assert len(chain_reads) == 1, 'expiry and checked pages reuse the same native listing'
 
 
