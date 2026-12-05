@@ -304,17 +304,16 @@ async def test_closed_research_finishes_when_metrics_arrive_without_live_book(mo
 
 @pytest.mark.asyncio
 async def test_frozen_reference_reads_on_separate_socket_without_entering_live_quote_evidence(monkeypatch):
-    from eventkit import Event
     from algo_trader_broker_adapter_ibkr_paper.options_frozen_quotes import read_frozen_snapshot
 
     identities = tuple(f'opt_{i:064x}' for i in range(3))
-    request = N(bindings=tuple(N(canonical_id=cid) for cid in identities), account='fixture')
+    request = N(bindings=tuple(N(canonical_id=cid, broker_contract_id=str(i)) for i, cid in enumerate(identities)),
+                account='fixture')
     connection = N(client=N(host='gateway', port=4004))
     calls = []
+    loop = asyncio.get_running_loop()
 
-    class FrozenSocket:
-        pendingTickersEvent = Event()
-
+    class FrozenSocket(IB):
         async def connectAsync(self, host, port, **values):
             assert (host, port) == ('gateway', 4004)
             assert values['readonly'] and values['clientId'] != 0 and not values['fetchFields']
@@ -328,20 +327,35 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
             calls.append('frozen')
 
         def reqMktData(self, contract, *args):
-            calls.append(contract)
-            return N(marketDataType=2 if contract == 'frozen-option' else 1,
-                     bid=2, ask=2.1, bidSize=10, askSize=12)
+            calls.append(contract.right)
+            req_id = len(calls)
+            ticker = self.wrapper.startTicker(req_id, contract, 'mktData')
+            def publish():
+                self.wrapper.lastTime = datetime.now(timezone.utc)
+                self.wrapper.marketDataType(req_id, 2 if contract.right == 'C' else 1)
+                self.wrapper.priceSizeTick(req_id, 1, 2, 10)
+                self.wrapper.priceSizeTick(req_id, 2, 2.1, 12)
+                self.wrapper.tickSize(req_id, 8, 126)
+                self.wrapper.tickSize(req_id, 29, 9000)
+                self.wrapper.tickOptionComputation(req_id, 13, 0, .31, .56, 2.05, .01, .02, .12, -.03, 650.)
+                self.wrapper.tcpDataProcessed()
+            loop.call_soon(publish)
+            return ticker
 
         def disconnect(self):
             calls.append('disconnect')
 
     monkeypatch.setattr('ib_async.IB', FrozenSocket)
     snapshot = await read_frozen_snapshot(connection, N(native_account_ref='verified-account'), request,
-        ['frozen-option', 'live-option', 'unknown-calendar'], set(identities[:2]), timeout=.025)
+        [Option('QQQ', '20261210', 650, side, 'SMART', conId=i) for i, side in enumerate(('C', 'P', 'C'), 1)],
+        set(identities[:2]), timeout=.025)
 
-    assert calls == ['connect', 'frozen', 'frozen-option', 'live-option', 'disconnect']
+    assert calls == ['connect', 'frozen', 'C', 'P', 'disconnect']
     assert snapshot.missing_contract_ids == identities[1:]
     quote, = snapshot.quotes
     assert (quote.canonical_id, quote.bid, quote.ask, quote.feed) == (identities[0], '2', '2.1', 'IBKR_FROZEN')
     assert quote.received_at == quote.quote_at and quote.reference_pricing_allowed is False
-    assert quote.oi is None and quote.greeks_as_of is None
+    assert quote.oi is None
+    assert quote.volume == 126 and quote.volume_as_of and quote.volume_date is None
+    assert (quote.iv_decimal, quote.delta) == ('0.31', '0.56')
+    assert quote.greeks_as_of and quote.native_greeks.observed_at == quote.greeks_as_of

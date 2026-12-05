@@ -157,7 +157,9 @@ def capture_observations(ticker, target, started):
                 # IB reports an OI value but no business-date attribution here.
                 # Keep that date unknown instead of treating receipt as OI date.
                 target.update(oi=oi, oi_observed_at=tick.time.isoformat().replace('+00:00', 'Z'))
-        if tick.tickType in {8, 29, 30} and tick.time.tzinfo is not None and tick.time >= started:
+        # Tick 8 is the exact subscribed contract. Generic call/put volume
+        # is a separate field and must not overwrite its observation.
+        if tick.tickType == 8 and tick.time.tzinfo is not None and tick.time >= started:
             volume = size(tick.size)
             if volume is not None and volume >= 0:
                 target.update(volume=volume, volume_as_of=tick.time.isoformat().replace('+00:00', 'Z'))
