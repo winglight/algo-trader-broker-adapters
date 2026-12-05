@@ -308,7 +308,7 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
 
     identities = tuple(f'opt_{i:064x}' for i in range(3))
     request = N(bindings=tuple(N(canonical_id=cid, broker_contract_id=str(i)) for i, cid in enumerate(identities)),
-                account='fixture')
+                account='fixture', prefer_closed_reference=False)
     connection = N(client=N(host='gateway', port=4004))
     calls = []
     loop = asyncio.get_running_loop()

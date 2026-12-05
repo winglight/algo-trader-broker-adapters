@@ -53,13 +53,17 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                     changed.clear()
                     await changed.wait()
                 # The same broker packet usually has the session volume and
-                # model Greeks. Give trailing callbacks a short bounded grace.
-                if any('volume' not in observations.get(id(ticker), {}) or req_id not in greeks.rows
-                       for _, ticker, req_id in rows):
+                # model Greeks. The follow-up for missing Greeks can wait
+                # longer because the table already has its frozen books.
+                def metrics_pending():
+                    return any('volume' not in observations.get(id(ticker), {})
+                               or not 0 < (greeks.rows.get(req_id, (None, {}))[1].get('implied_vol') or 0) < 1e53
+                               for _, ticker, req_id in rows)
+
+                if metrics_pending():
                     try:
-                        async with asyncio.timeout(0.35):
-                            while any('volume' not in observations.get(id(ticker), {}) or req_id not in greeks.rows
-                                      for _, ticker, req_id in rows):
+                        async with asyncio.timeout(4 if request.prefer_closed_reference else 0.35):
+                            while metrics_pending():
                                 changed.clear()
                                 await changed.wait()
                     except TimeoutError:
