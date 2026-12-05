@@ -128,6 +128,7 @@ class IBOptionReads:
         self._option_bar_owner_tokens = set()
         self._option_reference_quotes = OrderedDict()
         self._option_reference_slots = asyncio.Semaphore(8)
+        self._option_frozen_read = asyncio.Lock()
         self._option_research_snapshots = asyncio.Condition()
         self._option_research_lines = 0
         self._option_research_reads = 0
@@ -431,12 +432,28 @@ class IBOptionReads:
             resolve_contract=resolve_contract, flex_state=flex_state)
 
     async def option_snapshot(self, request):
+        from .options_frozen_quotes import FROZEN_FEED, read_frozen_snapshot
+        from .options_quote_references import closed_bindings
+
+        if type(request) is SnapshotRequest and request.feed == FROZEN_FEED:
+            check(request.purpose == 'RESEARCH' and len(request.bindings) <= 40,
+                  'IB frozen books are restricted to bounded research reads')
+
+            async def frozen(ib, bound):
+                contracts = self._option_bound_contracts(request, fresh=True)
+                closed = closed_bindings(self, request, datetime.now(timezone.utc))
+                return await read_frozen_snapshot(ib, bound, request, contracts, closed,
+                                                  timeout=min(5.5, self._qualification_timeout))
+
+            async with self._option_frozen_read:
+                return await self._option_read(request, frozen)
+
         check(type(request) is SnapshotRequest and request.feed == FEED, "IB snapshot requires explicit IBKR_LIVE feed")
         from .options_quotes import read_snapshot
 
         async def read(ib, bound):
             contracts = self._option_bound_contracts(request, fresh=True)
-            from .options_quote_references import closed_bindings, with_references, start_reference_reads, cancel_reference_reads
+            from .options_quote_references import with_references, start_reference_reads, cancel_reference_reads
             closed = closed_bindings(self, request, datetime.now(timezone.utc))
             deadline = asyncio.get_running_loop().time() + self._qualification_timeout
             display_closed = request.prefer_closed_reference and len(closed) == len(contracts)

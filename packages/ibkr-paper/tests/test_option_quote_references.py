@@ -300,3 +300,48 @@ async def test_closed_research_finishes_when_metrics_arrive_without_live_book(mo
     else:
         assert quote.greeks_as_of is None
     assert cancelled == [41] and not ib.wrapper.reqId2Ticker
+
+
+@pytest.mark.asyncio
+async def test_frozen_reference_reads_on_separate_socket_without_entering_live_quote_evidence(monkeypatch):
+    from eventkit import Event
+    from algo_trader_broker_adapter_ibkr_paper.options_frozen_quotes import read_frozen_snapshot
+
+    identities = tuple(f'opt_{i:064x}' for i in range(3))
+    request = N(bindings=tuple(N(canonical_id=cid) for cid in identities), account='fixture')
+    connection = N(client=N(host='gateway', port=4004))
+    calls = []
+
+    class FrozenSocket:
+        pendingTickersEvent = Event()
+
+        async def connectAsync(self, host, port, **values):
+            assert (host, port) == ('gateway', 4004)
+            assert values['readonly'] and values['clientId'] != 0 and not values['fetchFields']
+            calls.append('connect')
+
+        def managedAccounts(self):
+            return ('verified-account',)
+
+        def reqMarketDataType(self, mode):
+            assert mode == 2
+            calls.append('frozen')
+
+        def reqMktData(self, contract, *args):
+            calls.append(contract)
+            return N(marketDataType=2 if contract == 'frozen-option' else 1,
+                     bid=2, ask=2.1, bidSize=10, askSize=12)
+
+        def disconnect(self):
+            calls.append('disconnect')
+
+    monkeypatch.setattr('ib_async.IB', FrozenSocket)
+    snapshot = await read_frozen_snapshot(connection, N(native_account_ref='verified-account'), request,
+        ['frozen-option', 'live-option', 'unknown-calendar'], set(identities[:2]), timeout=.025)
+
+    assert calls == ['connect', 'frozen', 'frozen-option', 'live-option', 'disconnect']
+    assert snapshot.missing_contract_ids == identities[1:]
+    quote, = snapshot.quotes
+    assert (quote.canonical_id, quote.bid, quote.ask, quote.feed) == (identities[0], '2', '2.1', 'IBKR_FROZEN')
+    assert quote.received_at == quote.quote_at and quote.reference_pricing_allowed is False
+    assert quote.oi is None and quote.greeks_as_of is None
