@@ -163,10 +163,10 @@ async def test_history_starts_alongside_full_live_observation_budget(monkeypatch
         return None
     monkeypatch.setattr(references,'last_bbo',history)
     original=quotes.read_snapshot
-    async def live(ib,request,contracts,*,timeout):
+    async def live(ib,request,contracts,*,timeout,closed):
         await asyncio.wait_for(started.wait(),.1)
         assert timeout > 2, 'Historical BBO must not truncate OI/Greek receive time'
-        return await original(ib,request,contracts,timeout=timeout)
+        return await original(ib,request,contracts,timeout=timeout,closed=closed)
     monkeypatch.setattr(quotes,'read_snapshot',live)
     await read_flow(monkeypatch)
 
@@ -238,8 +238,9 @@ async def test_closed_display_snapshot_releases_live_lines_without_shortening_hi
     a._option_read = run
     monkeypatch.setattr(references, 'closed_bindings', lambda *args: {CID} if closed else set())
 
-    async def live(ib, request, contracts, *, timeout):
+    async def live(ib, request, contracts, *, timeout, closed):
         assert timeout == expected_timeout
+        assert closed == ({CID} if expected_timeout in {1.25, 8} else set())
         return OptionMarketSnapshot('test', (), (CID,), False, 0, observed)
 
     async def history(adapter, ib, contract, deadline, *, max_wait=None):
@@ -254,3 +255,48 @@ async def test_closed_display_snapshot_releases_live_lines_without_shortening_hi
     if closed:
         assert result.quotes[0].quality == 'RESEARCH_ONLY'
         assert result.quotes[0].quote_at == at.isoformat().replace('+00:00', 'Z')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('has_native_greeks', [False, True])
+async def test_closed_research_finishes_when_metrics_arrive_without_live_book(monkeypatch, has_native_greeks):
+    from algo_trader_broker_adapter_ibkr_paper.options_quotes import read_snapshot
+
+    ib = IB()
+    native = Option('QQQ', '20261209', 650, 'C', 'SMART', conId=123)
+    binding = N(canonical_id=CID, broker_contract_id='123')
+    request = N(bindings=(binding,), purpose='RESEARCH', prefer_closed_reference=False,
+                max_age_ms=30000, account='fixture', feed='IBKR_LIVE')
+    cancelled = []
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 41)
+    monkeypatch.setattr(ib.client, 'cancelMktData', cancelled.append)
+
+    def subscribe(req_id, *args):
+        def metrics():
+            ib.wrapper.lastTime = datetime.now(timezone.utc)
+            ib.wrapper.marketDataType(req_id, 2)
+            ib.wrapper.tickSize(req_id, 27, 13)
+            ib.wrapper.tickSize(req_id, 8, 0)
+            ib.wrapper.tcpDataProcessed()
+
+        def native_greeks():
+            ib.wrapper.lastTime = datetime.now(timezone.utc)
+            ib.wrapper.tickOptionComputation(req_id, 13, 0, .25, .55, 1.275, .01, .02, .12, -.03, 650.)
+            ib.wrapper.tcpDataProcessed()
+
+        loop.call_soon(metrics)
+        if has_native_greeks:
+            loop.call_later(.025, native_greeks)
+
+    monkeypatch.setattr(ib.client, 'reqMktData', subscribe)
+    snapshot = await asyncio.wait_for(read_snapshot(ib, request, [native], timeout=8, closed={CID}), 1.5)
+    quote, = snapshot.quotes
+    assert quote.bid is quote.ask is None
+    assert (quote.oi, quote.volume) == (13, 0)
+    assert quote.oi_observed_at and quote.volume_as_of
+    if has_native_greeks:
+        assert (quote.iv_decimal, quote.delta) == ('0.25', '0.55') and quote.greeks_as_of
+    else:
+        assert quote.greeks_as_of is None
+    assert cancelled == [41] and not ib.wrapper.reqId2Ticker

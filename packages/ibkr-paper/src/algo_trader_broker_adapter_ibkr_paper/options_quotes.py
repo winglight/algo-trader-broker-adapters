@@ -12,6 +12,9 @@ from .options_reads import native_decimal, now_wire
 from .options_greeks import GreekCapture, normalized_greeks
 
 
+CLOSED_GREEKS_GRACE_SECONDS = 0.35
+
+
 def amount(value):
     try:
         return native_decimal(value)
@@ -27,12 +30,24 @@ def size(value):
     return int(number) if number == number.to_integral_value() else None
 
 
-async def read_snapshot(ib, request, contracts, *, timeout):
+async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
     from ib_async import Ticker
 
     subscriptions, ticks, observations, changed = [], {}, {}, asyncio.Event()
     started = datetime.now(timezone.utc)
     greeks = GreekCapture(ib)
+    loop = asyncio.get_running_loop()
+
+    async def wait_until(ready, deadline):
+        while not ready():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            changed.clear()
+            try:
+                await asyncio.wait_for(changed.wait(), remaining)
+            except TimeoutError:
+                return
 
     def update(ticker):
         sides = ticks[id(ticker)]
@@ -61,41 +76,47 @@ async def read_snapshot(ib, request, contracts, *, timeout):
             subscriptions.append((req_id, ticker))
             greeks.register(req_id)
             ib.client.reqMktData(req_id, contract, "100,101", False, False, [])
-        deadline = asyncio.get_running_loop().time() + timeout
+        deadline = loop.time() + timeout
+        bound_subscriptions = tuple(zip(request.bindings, subscriptions, strict=True))
         # IB may first deliver -1/NaN sides (including when changing to frozen
         # data), then the actual quote. Missing-side callbacks are not a final
         # snapshot; retain the request until both prices arrive or time expires.
-        while not all(len(ticks[id(ticker)]) == 2
-                      and all(side[0] is not None for side in ticks[id(ticker)].values())
-                      and (request.purpose != "ENTRY" or all(value is not None for value in
-                           normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[:4]))
-                      for binding, (req_id, ticker) in zip(request.bindings, subscriptions)):
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
-            changed.clear()
-            try:
-                await asyncio.wait_for(changed.wait(), remaining)
-            except asyncio.TimeoutError:
-                break
+        def native_book(ticker):
+            sides = ticks[id(ticker)]
+            return len(sides) == 2 and all(side[0] is not None for side in sides.values())
+
+        def books_ready():
+            return all((request.purpose == 'RESEARCH' and binding.canonical_id in closed)
+                       or (native_book(ticker)
+                           and (request.purpose != 'ENTRY' or all(value is not None for value in
+                                normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[:4])))
+                       for binding, (req_id, ticker) in bound_subscriptions)
+
+        await wait_until(books_ready, deadline)
         # BBO can precede generic OI/volume callbacks. Let research hydration
         # receive those observations within the original request deadline.
         if request.purpose == 'RESEARCH':
-            metrics_deadline = deadline if request.prefer_closed_reference else min(deadline, asyncio.get_running_loop().time() + 1)
-            while not all('oi' in observations[id(ticker)] and 'volume' in observations[id(ticker)]
-                          and normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[4] is not None
-                          for binding, (req_id, ticker) in zip(request.bindings, subscriptions)):
-                remaining = metrics_deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    break
-                changed.clear()
-                try:
-                    await asyncio.wait_for(changed.wait(), remaining)
-                except asyncio.TimeoutError:
-                    break
+            # Closed books are acquired concurrently through historical BID_ASK.
+            # Keep the metrics budget, then release the quote lines promptly
+            # when the broker has sent OI and volume, even without model ticks.
+            all_closed = len(closed) == len(bound_subscriptions)
+            def metrics_ready():
+                return all('oi' in observations[id(ticker)] and 'volume' in observations[id(ticker)]
+                           for _, ticker in subscriptions)
+
+            metrics_deadline = deadline if request.prefer_closed_reference else min(deadline, loop.time() + 1)
+            if all_closed:
+                # Some venues still send a usable book outside regular hours.
+                # Keep the ordinary post-book budget if those sides arrive.
+                await wait_until(lambda: metrics_ready() or all(native_book(ticker) for _, ticker in subscriptions), deadline)
+                metrics_deadline = deadline if request.prefer_closed_reference else min(deadline, loop.time() + 1)
+            await wait_until(metrics_ready, metrics_deadline)
+            greeks_deadline = min(metrics_deadline, loop.time() + CLOSED_GREEKS_GRACE_SECONDS) if all_closed else metrics_deadline
+            await wait_until(lambda: all(normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[4] is not None
+                                        for binding, (req_id, ticker) in bound_subscriptions), greeks_deadline)
         received, quotes, missing = now_wire(), [], []
         all_side_times = []
-        for binding, (req_id, ticker) in zip(request.bindings, subscriptions):
+        for binding, (req_id, ticker) in bound_subscriptions:
             sides = ticks[id(ticker)]
             native = greeks.observation(req_id, binding, ticker.marketDataType)
             metrics = observations[id(ticker)]

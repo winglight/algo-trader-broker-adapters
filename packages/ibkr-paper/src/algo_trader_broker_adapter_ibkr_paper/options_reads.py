@@ -449,7 +449,7 @@ class IBOptionReads:
             pending = start_reference_reads(self, ib, request, contracts, closed, deadline,
                                             max_wait=2 if display_closed else None)
             try:
-                result = await read_snapshot(ib, request, contracts, timeout=live_timeout)
+                result = await read_snapshot(ib, request, contracts, timeout=live_timeout, closed=closed)
                 result = await with_references(self, ib, request, contracts, result, closed, deadline, pending=pending)
             finally:
                 await cancel_reference_reads(pending)
