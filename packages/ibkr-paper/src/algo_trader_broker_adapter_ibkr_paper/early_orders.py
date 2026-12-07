@@ -70,24 +70,27 @@ def require_early_protocol(client, values):
         raise IBOrderError("IB EARLY fields require Gateway protocol 228", code="ib_early_order_unsupported")
 
 
-def install_explicit_early_encoding(client):
+def install_explicit_order_encoding(client):
     if getattr(client, "MaxClientVersion", 0) < EARLY_SERVER_VERSION:
         return
     original = client.placeOrder
 
     def place_order(order_id, contract, order):
         explicit = explicit_early_fields(order)
-        if not explicit:
+        staged = order.transmit is False
+        if not explicit and not staged:
             return original(order_id, contract, order)
         require_early_protocol(client, explicit)
         from ib_async._pb_msgids import PLACE_ORDER
         from ib_async._proto.orders import createPlaceOrderRequestProto
 
-        # Upstream 3.0.0 omits false booleans. Keep a caller's explicit
-        # false present, including when changing an existing native order.
+        # Preserve explicit false values omitted by the upstream encoder.
+        # A staged order must carry its untransmitted intent on the wire.
         if not order.orderType.startswith("VOL"):
             order.volatility = None
         request = createPlaceOrderRequestProto(order_id, contract, order)
+        if staged:
+            request.order.transmit = False
         for name, value in explicit.items():
             setattr(request.order, name, value)
         client.sendProto(PLACE_ORDER, request.SerializeToString())

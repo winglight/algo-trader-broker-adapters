@@ -25,7 +25,7 @@ from ib_async.objects import ExecutionFilter
 from .native_requests import finish_request, request_future
 from .early_orders import (
     explicit_early_fields,
-    install_explicit_early_encoding,
+    install_explicit_order_encoding,
     native_early_fields,
     require_early_protocol,
     set_early_fields,
@@ -217,7 +217,7 @@ IBKR_ADAPTER_ID = "ibkr_paper"
 
 def _ib_with_stop_session_readback() -> IB:
     ib = IB()
-    install_explicit_early_encoding(ib.client)
+    install_explicit_order_encoding(ib.client)
     retain_early_presence = track_early_reply_presence(ib.client)
     wrapper = ib.wrapper
     open_order = wrapper.openOrder

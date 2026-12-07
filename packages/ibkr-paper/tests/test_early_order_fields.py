@@ -16,6 +16,44 @@ def _order(**kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flags", [
+    {},
+    {"include_early": True, "conditions_include_early": False},
+    {"include_early": False, "conditions_include_early": True},
+])
+async def test_untransmitted_order_explicitly_encodes_false_on_the_wire(monkeypatch, flags):
+    pb = pytest.importorskip("ib_async._pb.PlaceOrderRequest_pb2")
+    from ib_async import TimeCondition
+    from ib_async._pb_msgids import PLACE_ORDER, PROTOBUF_MSG_ID
+
+    ib = _ib_with_stop_session_readback()
+    ib.client.connState = ib.client.CONNECTED
+    ib.client._serverVersion = 228
+    frames = []
+    monkeypatch.setattr(ib.client.conn, "sendMsg", frames.append)
+    contract, order = _order(**flags)
+    order.transmit = False
+    condition_time = "20990101 20:30:00 US/Eastern"
+    if flags:
+        order.conditions = [TimeCondition(time=condition_time)]
+
+    ib.client.placeOrder(42, contract, order)
+
+    frame, = frames
+    assert int.from_bytes(frame[:4], "big") == len(frame) - 4
+    assert int.from_bytes(frame[4:8], "big") == PROTOBUF_MSG_ID + PLACE_ORDER
+    request = pb.PlaceOrderRequest.FromString(frame[8:])
+    assert request.order.HasField("transmit") and request.order.transmit is False
+    assert request.order.HasField("includeEarly") is bool(flags)
+    assert request.order.HasField("conditionsIncludeEarly") is bool(flags)
+    if flags:
+        assert request.order.includeEarly is flags["include_early"]
+        assert request.order.conditionsIncludeEarly is flags["conditions_include_early"]
+        condition, = request.order.conditions
+        assert condition.type == 3 and condition.time == condition_time
+
+
+@pytest.mark.asyncio
 async def test_early_order_bytes_and_replies_preserve_explicit_false():
     pb = pytest.importorskip("ib_async._pb.PlaceOrderRequest_pb2")
     from ib_async._pb.CompletedOrder_pb2 import CompletedOrder
@@ -39,6 +77,7 @@ async def test_early_order_bytes_and_replies_preserve_explicit_false():
     message_id, data = captured.pop()
     assert message_id == PLACE_ORDER
     request = pb.PlaceOrderRequest.FromString(data)
+    assert request.order.HasField("transmit") and request.order.transmit is True
     assert request.order.HasField("includeEarly") and request.order.includeEarly is False
     assert request.order.HasField("conditionsIncludeEarly") and request.order.conditionsIncludeEarly is True
 
