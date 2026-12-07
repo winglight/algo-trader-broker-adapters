@@ -26,6 +26,7 @@ from .contract_builder import (
     infer_future_expiry,
     normalize_contract_local_symbol,
 )
+from .early_orders import set_early_fields
 
 _INDEX_FUTURE_SYMBOLS: frozenset[str] = frozenset(INDEX_FUTURE_SYMBOLS)
 _INDEX_FUTURE_PRICE_TICKS: dict[str, Decimal] = {
@@ -69,6 +70,8 @@ class StockOrderRequest:
     outside_rth: bool | None = None
     open_close: str | None = None
     order_id: int | None = None
+    include_early: bool | None = None
+    conditions_include_early: bool | None = None
 
     def build(self) -> Tuple[Stock, Order]:
         """Create the :class:`Stock` contract and :class:`Order`."""
@@ -101,6 +104,12 @@ class StockOrderRequest:
             open_close=self.open_close,
             order_id=self.order_id,
         )
+        set_early_fields(order, {
+            name: value for name, value in (
+                ("includeEarly", self.include_early),
+                ("conditionsIncludeEarly", self.conditions_include_early),
+            ) if value is not None
+        })
         return contract, order
 
 
@@ -258,6 +267,7 @@ class OrderResult:
     avg_fill_price: float | None
     contract: dict[str, object]
     perm_id: str | None = None
+    native_early: dict[str, bool] | None = None
 
 
 def _build_order(

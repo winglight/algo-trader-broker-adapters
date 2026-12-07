@@ -4,6 +4,9 @@ import itertools
 from datetime import datetime, timezone
 
 import pytest
+
+from ._native_fixture import market_contracts, market_data, start_market_data
+from algo_trader_broker_adapter_ibkr_paper.native_requests import find_ticker_request
 from ib_async import IB, Future
 
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
@@ -49,7 +52,7 @@ async def test_354_is_a_scoped_wait_source_failure_with_original_log(native, cap
     ib, contract, client, calls, cancelled = native
     initial = len(ib.errorEvent)
     stream = await client.stream_real_time_price(contract)
-    assert not hasattr(ib.wrapper.reqId2Ticker[stream.req_id], 'reqId')
+    assert not hasattr(market_data(ib.wrapper)[stream.req_id], 'reqId')
     if after_tick:
         tick(ib, stream.req_id)
         assert (await anext(stream)).last == 30.5
@@ -64,8 +67,8 @@ async def test_354_is_a_scoped_wait_source_failure_with_original_log(native, cap
                and 'Error 354, reqId 214346' in r.getMessage() for r in caplog.records)
     assert cancelled == [stream.req_id]
     assert len(ib.errorEvent) == initial
-    assert ib.wrapper.reqId2Ticker == {}
-    assert ib.wrapper._reqId2Contract == {}
+    assert market_data(ib.wrapper) == {}
+    assert market_contracts(ib.wrapper) == {}
     assert calls == [(stream.req_id, contract, '', False, False, [])]
     await stream.aclose()
     with pytest.raises(StopAsyncIteration):
@@ -76,7 +79,7 @@ async def test_354_is_a_scoped_wait_source_failure_with_original_log(native, cap
 @pytest.mark.asyncio
 async def test_two_clicks_same_contract_are_isolated_and_reopen(native):
     ib, contract, client, calls, cancelled = native
-    retained = ib.wrapper.startTicker(900, contract, 'mktData')
+    retained = start_market_data(ib.wrapper, 900, contract)
     first = await client.stream_real_time_price(contract)
     second = await client.stream_real_time_price(contract)
     assert first.req_id != second.req_id
@@ -86,15 +89,15 @@ async def test_two_clicks_same_contract_are_isolated_and_reopen(native):
     # The other request and existing chart subscription survive.
     tick(ib, second.req_id, 31)
     assert (await anext(second)).last == 31
-    assert ib.wrapper.reqId2Ticker[900] is retained
-    assert ib.wrapper.ticker2ReqId['mktData'][retained] == 900
+    assert market_data(ib.wrapper)[900] is retained
+    assert find_ticker_request(ib.wrapper, retained, retained.contract) == 900
     await second.aclose()
     reopened = await client.stream_real_time_price(contract)
     tick(ib, reopened.req_id, 32)
     assert (await anext(reopened)).last == 32
     await reopened.aclose()
     assert cancelled == [first.req_id, second.req_id, reopened.req_id]
-    assert ib.wrapper.reqId2Ticker == {900: retained}
+    assert market_data(ib.wrapper) == {900: retained}
 
 
 @pytest.mark.asyncio
@@ -145,7 +148,7 @@ async def test_close_before_first_read_or_during_read_is_idempotent(native, star
             await asyncio.wait_for(waiting, .5)
     assert cancelled == [stream.req_id]
     assert len(ib.errorEvent) == initial
-    assert ib.wrapper.reqId2Ticker == {}
+    assert market_data(ib.wrapper) == {}
 
 
 @pytest.mark.asyncio
@@ -158,7 +161,7 @@ async def test_cancel_pending_read_cleans_up(native):
     with pytest.raises(asyncio.CancelledError):
         await waiting
     assert cancelled == [stream.req_id]
-    assert ib.wrapper.reqId2Ticker == {}
+    assert market_data(ib.wrapper) == {}
 
 
 @pytest.mark.asyncio
@@ -183,7 +186,7 @@ async def test_native_send_failure_detaches_callbacks(native, monkeypatch):
     with pytest.raises(IBMarketDataError, match='Failed to subscribe'):
         await client.stream_real_time_price(contract)
     assert len(ib.errorEvent) == initial
-    assert ib.wrapper.reqId2Ticker == {}
+    assert market_data(ib.wrapper) == {}
 
 @pytest.mark.asyncio
 async def test_consecutive_ticks_keep_stream_alive(native):
@@ -222,7 +225,7 @@ async def test_cancel_transport_failure_keeps_primary_result(native, monkeypatch
         await stream.aclose()
     await stream.aclose()
     assert cancelled == [stream.req_id]
-    assert ib.wrapper.reqId2Ticker == {}
+    assert market_data(ib.wrapper) == {}
     assert any('Failed to cancel closed IB real-time price request' in r.message
                for r in caplog.records)
 

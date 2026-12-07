@@ -26,7 +26,7 @@ def native(monkeypatch):
     monkeypatch.setattr(ib, 'managedAccounts', lambda: ['DU-FIXTURE'])
     ids, sent, canceled = count(100), [], []
     monkeypatch.setattr(ib.client, 'getReqId', lambda: next(ids))
-    monkeypatch.setattr(ib.client, 'serverVersion', lambda: 178)
+    monkeypatch.setattr(ib.client, 'serverVersion', lambda: ib.client.MaxClientVersion)
     monkeypatch.setattr(ib.client, 'cancelHistoricalData', canceled.append)
     now = datetime.now(UTC)
     at = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
@@ -64,6 +64,14 @@ def native(monkeypatch):
                            row=row, bound=bound, client=client, calls=calls)
 
 
+def assert_native_history_released(ib):
+    wrapper = ib.wrapper
+    if hasattr(wrapper, 'subscriptions'):
+        assert not wrapper.subscriptions and not wrapper.requests
+    else:
+        assert not wrapper.reqId2Subscriber and not wrapper._futures
+
+
 @pytest.mark.asyncio
 async def test_native_updates_shared_owners_and_final_cancel(native):
     a = native.adapter.stream_option_bars(native.request)
@@ -81,7 +89,7 @@ async def test_native_updates_shared_owners_and_final_cancel(native):
     assert native.canceled == []
     await b.aclose()
     assert native.canceled == [native.sent[0][0]]
-    assert not native.ib.wrapper.reqId2Subscriber and not native.ib.wrapper._futures
+    assert_native_history_released(native.ib)
     assert not native.adapter._option_bar_registry
 
 
@@ -102,7 +110,7 @@ async def test_timeout_cancels_and_releases(native, monkeypatch):
     with pytest.raises(BrokerConnectionError, match="timed out"):
         await anext(a)
     assert len(native.sent) == len(native.canceled) == 1
-    assert not native.ib.wrapper.reqId2Subscriber and not native.ib.wrapper._futures
+    assert_native_history_released(native.ib)
 
 
 @pytest.mark.asyncio
@@ -204,7 +212,7 @@ async def test_cancel_failure_surfaces(native, monkeypatch):
     monkeypatch.setattr(native.ib.client, 'cancelHistoricalData', fail)
     with pytest.raises(BrokerConnectionError, match='cancellation failed'):
         await a.aclose()
-    assert not native.ib.wrapper.reqId2Subscriber
+    assert_native_history_released(native.ib)
 
 
 @pytest.mark.asyncio
@@ -465,8 +473,7 @@ async def test_162_cleans_native_request_and_fans_out_terminal_error(native, mon
     assert len(native.sent) == len(native.canceled) == 1
     assert not native.adapter._option_bar_registry
     assert not native.adapter._option_bar_owner_tokens
-    assert not native.ib.wrapper.reqId2Subscriber
-    assert not native.ib.wrapper._futures
+    assert_native_history_released(native.ib)
 
 
 @pytest.mark.asyncio

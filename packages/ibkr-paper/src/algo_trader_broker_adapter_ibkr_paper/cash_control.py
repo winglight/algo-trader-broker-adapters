@@ -8,7 +8,7 @@ from algo_trader_broker_sdk import SubmissionGate, BrokerContractError
 from algo_trader_broker_sdk.cash_control import CashOrderQuery, CashOrderState, CashOrderEvidence
 from algo_trader_broker_sdk.options import check
 
-from .options_account_native import open_orders, completed_orders, positions, raw_bytes
+from .options_account_native import completed_orders, completion_status, open_orders, positions, raw_bytes
 from .options_orders import transport_ready
 from .options_reads import native_decimal, now_wire
 
@@ -75,7 +75,8 @@ async def native_read(adapter, ib, bound, request):
     # Account execution matching; the original query still carries the API ID
     # used by the current client's cancellation port.
     native_id = "IBKR_PERM_ID:" + str(order["permId"])
-    state = CashOrderState(request, native_id, STATUS.get(item["state"]["status"], "UNKNOWN"), filled,
+    native_status = completion_status(item["state"]) if done else item["state"]["status"]
+    state = CashOrderState(request, native_id, STATUS.get(native_status, "UNKNOWN"), filled,
         sha256(raw).hexdigest(), now_wire())
     return CashOrderEvidence(state, raw), item
 

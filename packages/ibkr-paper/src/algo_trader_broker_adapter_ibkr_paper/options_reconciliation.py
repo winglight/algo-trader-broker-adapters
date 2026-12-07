@@ -10,7 +10,7 @@ from algo_trader_broker_sdk.options import (
 )
 from algo_trader_broker_sdk.options_events import OptionNativeOrderQuery, OptionRawEvent
 
-from .options_account_native import completed_orders, executions, open_orders, raw_bytes
+from .options_account_native import completed_orders, completion_status, executions, open_orders, raw_bytes
 from .options_events import SOURCE, STATUS, execution_revision
 from .options_reads import native_decimal, now_wire
 from .options_orders import matches_open_close
@@ -45,7 +45,7 @@ def order_state(original, row, fills, account):
     validate_order(original, row, account)
     order = row["order"]
     parent = str(order["permId"])
-    status = STATUS.get(row["state"]["status"])
+    status = STATUS.get(completion_status(row["state"]))
     check(status is not None, "IB native order status is unresolved")
     counts, seen, latest = Counter(), {}, {}
     intents = {leg.binding.broker_contract_id: leg for leg in original.legs}

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from ib_async import Ticker
 
+from .native_requests import register_ticker, unregister_ticker
 from .options_quotes import amount
 
 
@@ -25,8 +26,7 @@ async def read_stock_snapshot(ib, contract, *, timeout, serialize):
         changed.set()
 
     ticker.updateEvent += update
-    ib.wrapper.reqId2Ticker[req_id] = ticker
-    ib.wrapper._reqId2Contract[req_id] = contract
+    register_ticker(ib.wrapper, req_id, ticker, contract)
     try:
         ib.client.reqMktData(req_id, contract, '', False, False, [])
         deadline = asyncio.get_running_loop().time() + timeout
@@ -55,6 +55,5 @@ async def read_stock_snapshot(ib, contract, *, timeout, serialize):
         try:
             ib.client.cancelMktData(req_id)
         finally:
-            ib.wrapper.reqId2Ticker.pop(req_id, None)
-            ib.wrapper._reqId2Contract.pop(req_id, None)
+            unregister_ticker(ib.wrapper, req_id)
             ib.wrapper.pendingTickers.discard(ticker)

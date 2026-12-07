@@ -7,6 +7,7 @@ from contextlib import suppress
 
 from ib_async import Ticker
 
+from .native_requests import register_ticker, unregister_ticker
 from .exceptions import IBMarketDataError
 
 
@@ -26,8 +27,7 @@ class PriceStream:
         self.serialize, self.competing_error = serialize, competing_error
         self.ticker.updateEvent += self._update
         ib.errorEvent += self._error
-        ib.wrapper.reqId2Ticker[self.req_id] = self.ticker
-        ib.wrapper._reqId2Contract[self.req_id] = contract
+        register_ticker(ib.wrapper, self.req_id, self.ticker, contract)
         try:
             ib.client.reqMktData(self.req_id, contract, "", snapshot, False, [])
         except BaseException:
@@ -87,8 +87,7 @@ class PriceStream:
         self.closed.set_result(None)
         self.ticker.updateEvent -= self._update
         self.ib.errorEvent -= self._error
-        self.ib.wrapper.reqId2Ticker.pop(self.req_id, None)
-        self.ib.wrapper._reqId2Contract.pop(self.req_id, None)
+        unregister_ticker(self.ib.wrapper, self.req_id)
         self.ib.wrapper.pendingTickers.discard(self.ticker)
         if not self.failure.done():
             self.failure.cancel()

@@ -10,6 +10,9 @@ from itertools import count
 from hashlib import sha256
 
 import pytest
+
+from ._native_fixture import market_data, requests, start_market_data
+from algo_trader_broker_adapter_ibkr_paper.native_requests import find_ticker_request
 from ib_async import IB, ContractDetails, Option, OptionChain, Stock, Order, OrderState
 
 from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
@@ -250,7 +253,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert [b.broker_contract_id for b in bindings] == ["1590", "1595"]
         # Another consumer's ticker for the same conId survives this finite read.
         native = adapter._option_catalog["1590"][2].contract
-        existing = ib.wrapper.startTicker(900, native, "mktData")
+        existing = start_market_data(ib.wrapper, 900, native)
         request = SnapshotRequest(**values, bindings=bindings, feed="IBKR_LIVE", purpose="ENTRY" if delayed_greeks and not research_early_metrics else "RESEARCH",
                                   max_age_ms=5000, max_leg_skew_ms=1000)
         cached = adapter._option_catalog['1590']
@@ -285,13 +288,22 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert option_from_payload(type(snapshot), dataclass_to_payload(snapshot)) == snapshot
         if consume_snapshot is not None:
             await consume_snapshot(adapter, scope, contracts, bindings, snapshot)
-        assert canceled == [1000, 1001] and ib.wrapper.reqId2Ticker == {900: existing}
-        assert ib.wrapper.ticker2ReqId["mktData"][existing] == 900
+        assert canceled == [1000, 1001] and market_data(ib.wrapper) == {900: existing}
+        assert find_ticker_request(ib.wrapper, existing, existing.contract) == 900
 
         delayed_greeks = False
         await market_data_flow(adapter, ib, request, monkeypatch, calendar_reader=calendar_reader)
 
         canceled_accounts, canceled_positions, retained = [], [], {}
+        decoder = ib.client.decoder
+        protobuf = hasattr(decoder, "processProtoBuf")
+        if protobuf:
+            from ib_async._pb.AccountUpdateMulti_pb2 import AccountUpdateMulti
+            from ib_async._pb.AccountUpdateMultiEnd_pb2 import AccountUpdateMultiEnd
+            from ib_async._pb.PositionMulti_pb2 import PositionMulti
+            from ib_async._pb.PositionMultiEnd_pb2 import PositionMultiEnd
+            from ib_async._proto.contracts import createContractProto
+
         def account_values(req_id, account, model, ledger_only):
             assert (account, model, ledger_only) == ("DU-OPTIONS-FIXTURE", "", False)
             def receive():
@@ -299,8 +311,16 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
                         ("NetLiquidation", "10000.123456789012", "USD"), ("TotalCashValue", "9000", "USD"),
                         ("AvailableFunds", "8000", "USD"), ("BuyingPower", "32000", "USD"),
                         ("accountReady", "true", "")):
-                    ib.client.decoder.interpret(["73", "1", str(req_id), account, "", tag, value, currency])
-                ib.client.decoder.interpret(["74", "1", str(req_id)])
+                    if protobuf:
+                        row = AccountUpdateMulti(reqId=req_id, account=account, modelCode=model,
+                                                 key=tag, value=value, currency=currency)
+                        decoder.processProtoBuf(73, row.SerializeToString())
+                    else:
+                        decoder.interpret(["73", "1", str(req_id), account, model, tag, value, currency])
+                if protobuf:
+                    decoder.processProtoBuf(74, AccountUpdateMultiEnd(reqId=req_id).SerializeToString())
+                else:
+                    decoder.interpret(["74", "1", str(req_id)])
             asyncio.get_running_loop().call_soon(receive)
 
         def positions(req_id, account, model):
@@ -308,17 +328,25 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
             def receive():
                 # Real decoder and wrapper callbacks, not a prebuilt Account DTO.
                 for strike, qty, cost in ((590, "2", "240"), (595, "-2", "90")):
-                    ib.client.decoder.interpret(["71", "1", str(req_id), account, str(1000 + strike),
-                        "SPY", "OPT", expiry_native, str(strike), "C", "100", "", "USD",
-                        f"SPY   {expiry_occ}C{strike * 1000:08d}", "SPY", qty, cost, ""])
                     contract = adapter._option_catalog[str(1000 + strike)][2].contract
+                    if protobuf:
+                        row = PositionMulti(reqId=req_id, account=account, contract=createContractProto(contract),
+                                            position=qty, avgCost=float(cost), modelCode=model)
+                        decoder.processProtoBuf(71, row.SerializeToString())
+                    else:
+                        decoder.interpret(["71", "1", str(req_id), account, str(1000 + strike),
+                            "SPY", "OPT", expiry_native, str(strike), "C", "100", "", "USD",
+                            f"SPY   {expiry_occ}C{strike * 1000:08d}", "SPY", qty, cost, model])
                     # Same native account's existing portfolio callback gives
                     # an independent total-cost sample; it is not a new quote.
                     ib.wrapper.updatePortfolio(contract, Decimal(qty), 2.5 if strike == 590 else 1.0,
                         500.0 if strike == 590 else -200.0, float(cost),
                         20.0 if strike == 590 else -20.0, 0.0, account)
                 ib.wrapper.positionMulti(req_id,account,'',Stock('SPY','SMART','USD',conId=100),Decimal('-100'),0.)
-                ib.client.decoder.interpret(["72", "1", str(req_id)])
+                if protobuf:
+                    decoder.processProtoBuf(72, PositionMultiEnd(reqId=req_id).SerializeToString())
+                else:
+                    decoder.interpret(["72", "1", str(req_id)])
             asyncio.get_running_loop().call_soon(receive)
 
         def orders():
@@ -492,7 +520,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert booked.effective_at <= state.observed_at
         assert option_from_payload(type(state), dataclass_to_payload(state)) == state
         assert len(canceled_accounts) == 2 and len(canceled_positions) == 1
-        assert not ib.wrapper._futures
+        assert not requests(ib.wrapper)
         assert "positionMulti" not in ib.wrapper.__dict__ and "openOrder" not in ib.wrapper.__dict__
         if consume_account is not None:
             await consume_account(state)
@@ -520,32 +548,36 @@ async def market_data_flow(adapter, ib, snapshot_request, monkeypatch, *, calend
     second = adapter.stream_option_quotes(QuoteSubscription(**base, owner_id="owner-two", lease_seconds=30))
     try:
         q1, q2 = await asyncio.gather(anext(first), anext(second))
-        assert q1.quality == q2.quality == "MISSING"
-        async def executable(stream):
+        async def executable(stream, quote):
             # Book and model callbacks may publish separate intermediate
             # frames. Verify eventual complete quality within the same native
-            # timeout rather than assuming it is always the second frame.
+            # timeout regardless of how the event loop batches callbacks.
             for _ in range(64):
-                quote = await anext(stream)
-                if quote.quality == 'EXECUTABLE':
+                if quote.quality == 'EXECUTABLE' and quote.native_greeks is not None:
                     return quote
+                quote = await anext(stream)
             raise AssertionError('Synthetic native stream never became executable')
-        q1, q2 = await asyncio.wait_for(asyncio.gather(executable(first),executable(second)),2)
+        q1, q2 = await asyncio.wait_for(asyncio.gather(executable(first, q1), executable(second, q2)), 2)
         assert q1.canonical_id == q2.canonical_id == base["bindings"][0].canonical_id
         assert q1.quality == q2.quality == "EXECUTABLE"
         assert q1.native_greeks is not None and q2.native_greeks is not None
         await first.aclose()
-        assert len(ib.wrapper.reqId2Ticker) == 2  # Owner two plus pre-existing 900.
-        remaining = next(key for key in ib.wrapper.reqId2Ticker if key != 900)
+        assert len(market_data(ib.wrapper)) == 2  # Owner two plus pre-existing 900.
+        remaining = next(key for key in market_data(ib.wrapper) if key != 900)
         ib.wrapper.tcpDataArrived()
         ib.wrapper.priceSizeTick(remaining, 1, 1.26, 6)
         ib.wrapper.tcpDataProcessed()
         update = await asyncio.wait_for(anext(second), 2)
         assert (update.bid, update.bid_size) == ("1.26", 6)
+        ib.wrapper.tcpDataArrived()
+        ib.wrapper.priceSizeTick(remaining, 1, -1, 0)
+        ib.wrapper.tcpDataProcessed()
+        cleared = await asyncio.wait_for(anext(second), 2)
+        assert cleared.quality == "MISSING" and cleared.bid is None
     finally:
         await first.aclose()
         await second.aclose()
-    assert set(ib.wrapper.reqId2Ticker) == {900}
+    assert set(market_data(ib.wrapper)) == {900}
 
     # The broker may deliver real OI without any option book, especially
     # around a session boundary. Research consumers must receive that frame.
@@ -606,7 +638,7 @@ async def market_data_flow(adapter, ib, snapshot_request, monkeypatch, *, calend
         assert page.complete and page.next_cursor is None and len(output) == count
         if kind == "TRADE":
             assert [row.contracts for row in output] == [1, 2, 3]  # Same second survives pagination.
-    assert calls == ["BAR", "TRADES", "BID_ASK"] and not ib.wrapper._futures
+    assert calls == ["BAR", "TRADES", "BID_ASK"] and not requests(ib.wrapper)
 
     empty_request = OptionHistoryRequest(**{**base, "feed": "provider_native"}, data_kind="BAR",
         time_from=start.isoformat().replace("+00:00", "Z"),
@@ -623,7 +655,7 @@ async def market_data_flow(adapter, ib, snapshot_request, monkeypatch, *, calend
         message[0] = "Historical Market Data Service error message:" + failure
         with pytest.raises(BrokerContractError, match="history failed: 162"):
             await adapter.option_history(empty_request)
-    assert not ib.wrapper._futures
+    assert not requests(ib.wrapper)
 
     scope = {name: getattr(snapshot_request, name) for name in OptionScope.__dataclass_fields__}
     request = OptionCalendarQuery(**scope, bindings=snapshot_request.bindings, trade_date="2026-10-08")
@@ -643,7 +675,7 @@ async def market_data_flow(adapter, ib, snapshot_request, monkeypatch, *, calend
             await adapter.option_calendar(replace(request, trade_date=day))
         assert caught.value.details['calendar_reason'] == reason
     if calendar_reader is not None:
-        ib.client._serverVersion = 178
+        ib.client._serverVersion = ib.client.MaxClientVersion
         await calendar_reader(adapter, request)
 
 
@@ -686,9 +718,18 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
     preview_sockets, previewing = [], False
     native_orders, native_fills, native_fees, originals = {}, [], {}, {}
     ib.client.connState = ib.client.CONNECTED
-    ib.client._serverVersion = 178
+    ib.client._serverVersion = ib.client.MaxClientVersion
     ib.client.clientId = ib.wrapper.clientId = 40
-    assert await adapter.option_certification_context(scope) == 178
+    assert await adapter.option_certification_context(scope) == ib.client.MaxClientVersion
+
+    def message_id(raw):
+        if hasattr(ib.client, "sendProto"):
+            from ib_async._pb_msgids import PROTOBUF_MSG_ID
+
+            return int.from_bytes(raw[4:8], "big") - PROTOBUF_MSG_ID
+        return int(raw[4:].split(b"\0")[0])
+
+    commission_field = "commissionAndFees" if hasattr(ib.client, "sendProto") else "commission"
 
     async def sink(event):
         evidence.append(event)
@@ -702,9 +743,14 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             return
         assert len(stored) == len(sockets) + 1  # Durable callback preceded socket I/O.
         sockets.append(raw)
-        fields = raw[4:].split(b"\0")
-        if fields[0] == b"4":
-            native = native_orders[int(fields[2])]
+        if message_id(raw) == 4:
+            if hasattr(ib.client, "sendProto"):
+                from ib_async._pb.CancelOrderRequest_pb2 import CancelOrderRequest
+
+                order_id = CancelOrderRequest.FromString(raw[8:]).orderId
+            else:
+                order_id = int(raw[4:].split(b"\0")[2])
+            native = native_orders[order_id]
             native[2].status = "Cancelled"
             order = native[1]
             asyncio.get_running_loop().call_soon(ib.wrapper.orderStatus, order.orderId, "Cancelled",
@@ -731,7 +777,8 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         finally:
             previewing = False
         if order.whatIf:
-            state = OrderState(status="PreSubmitted", initMarginChange="310.25", commission=1.30, commissionCurrency="USD")
+            state = OrderState(status="PreSubmitted", initMarginChange="310.25", commissionCurrency="USD",
+                               **{commission_field: Decimal("1.30")})
             returned = deepcopy(order)
             returned.openClose = ""
             asyncio.get_running_loop().call_soon(ib.wrapper.openOrder, order_id,
@@ -753,7 +800,12 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                     # These fields are absent from the real completedOrder wire.
                     native = deepcopy(order)
                     native.clientId = native.orderId = 0
-                    ib.wrapper.completedOrder(deepcopy(contract), native, deepcopy(state))
+                    completed = deepcopy(state)
+                    if hasattr(ib.client, "sendProto"):
+                        completed.completedStatus = ("Filled Size: 2" if state.status == "Filled"
+                                                     else "Cancelled by Trader")
+                        completed.status = ""
+                    ib.wrapper.completedOrder(deepcopy(contract), native, completed)
             ib.wrapper.completedOrdersEnd()
         asyncio.get_running_loop().call_soon(receive)
 
@@ -839,7 +891,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             from algo_trader_broker_adapter_ibkr_paper.options_account_native import raw_value
             assert payload["contract"] == raw_value(expected_contract) and payload["order"] == raw_value(expected_order)
             assert payload["order"]["lmtPrice"] == ("-1.5" if combo else "1.25")
-            assert payload["order"]["action"] == "BUY" and payload["order"]["totalQuantity"] == 2
+            assert payload["order"]["action"] == "BUY" and Decimal(payload["order"]["totalQuantity"]) == 2
             assert payload["order"]["openClose"] == ("C" if combo else "O")
             from algo_trader_broker_adapter_ibkr_paper.options_orders import acknowledgement
             changed = deepcopy(payload["order"])
@@ -858,7 +910,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 assert [(leg["conId"], leg["ratio"], leg["action"], leg["openClose"])
                     for leg in payload["contract"]["comboLegs"]] == [(1590, 1, "SELL", 0), (1595, 1, "BUY", 0)]
             assert int.from_bytes(sockets[-1][:4], "big") == len(sockets[-1]) - 4
-            assert sockets[-1][4:].split(b"\0")[0] == b"3"  # Actual TWS placeOrder wire message.
+            assert message_id(sockets[-1]) == 3  # Actual TWS placeOrder wire message.
             # Continue the same native transaction through actual Wrapper
             # execution/commission/status callbacks after initial acknowledgement.
             from ib_async import Execution, CommissionReport
@@ -870,7 +922,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                     cumQty=1.0 if combo else 2.0, avgPrice=1.25 + index, orderRef=request.client_order_id)
                 native_fills.append((deepcopy(contracts[index]), deepcopy(execution)))
                 ib.wrapper.execDetails(-1, contracts[index], execution)
-                report = CommissionReport(execId=execution.execId, commission=0.65, currency="USD")
+                report = CommissionReport(execId=execution.execId, currency="USD", **{commission_field: Decimal("0.65")})
                 native_fees[execution.execId] = deepcopy(report)
                 ib.wrapper.commissionReport(report)
             if combo:
@@ -901,8 +953,8 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                     40, payload["order_id"], result.parent_order_ref)
                 await asyncio.sleep(0)
                 await adapter._option_events.flush()
-        assert len(sockets) == 3 and [raw[4:].split(b"\0")[0] for raw in sockets] == [b"3", b"3", b"4"]
-        assert len(preview_sockets) == 2 and all(raw[4:].split(b"\0")[0] == b"3" for raw in preview_sockets)
+        assert [message_id(raw) for raw in sockets] == [3, 3, 4]
+        assert [message_id(raw) for raw in preview_sockets] == [3, 3]
         # Continue the same execution through IB's native correction version.
         # The full .02 ID is retained; it must revise, not add to, the .01 fill.
         original_contract, original_execution = native_fills[0]
@@ -910,7 +962,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                             price=1.24, avgPrice=1.24)
         native_fills.append((deepcopy(original_contract), deepcopy(corrected)))
         ib.wrapper.execDetails(-1, original_contract, corrected)
-        corrected_fee = CommissionReport(execId=corrected.execId, commission=0.60, currency="USD")
+        corrected_fee = CommissionReport(execId=corrected.execId, currency="USD", **{commission_field: Decimal("0.60")})
         native_fees[corrected.execId] = deepcopy(corrected_fee)
         ib.wrapper.commissionReport(corrected_fee)
         await adapter._option_events.flush()

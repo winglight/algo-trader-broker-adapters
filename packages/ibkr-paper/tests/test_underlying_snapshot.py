@@ -3,6 +3,9 @@ import asyncio
 from datetime import datetime, timezone
 
 import pytest
+
+from ._native_fixture import market_contracts, market_data, start_market_data
+from algo_trader_broker_adapter_ibkr_paper.native_requests import find_ticker_request
 from ib_async import IB, Stock
 
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
@@ -13,7 +16,7 @@ from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 @pytest.mark.parametrize('feed,expected', [(1, 'IBKR_LIVE'), (2, 'IBKR_FROZEN'), (3, 'IBKR_DELAYED')])
 async def test_bbo_returns_without_snapshot_end_and_keeps_existing_stream(monkeypatch, feed, expected):
     ib, contract = IB(), Stock('QQQ', 'SMART', 'USD', conId=100)
-    existing = ib.wrapper.startTicker(900, contract, 'mktData')
+    existing = start_market_data(ib.wrapper, 900, contract)
     existing.bid, existing.ask = 1, 2
     canceled, stamps = [], []
     monkeypatch.setattr(ib.client, 'getReqId', lambda: 1000)
@@ -47,8 +50,8 @@ async def test_bbo_returns_without_snapshot_end_and_keeps_existing_stream(monkey
     assert (result['symbol'], result['dataFeed'], result['bid'], result['ask']) == ('QQQ', expected, '743.85', '743.93')
     assert result['timestamp'] == stamps[0].isoformat() and 'quoteTimestamp' not in result
     assert (result['bidSize'], result['askSize']) == ('5', '7')
-    assert canceled == [1000] and ib.wrapper.reqId2Ticker == {900: existing}
-    assert ib.wrapper.ticker2ReqId['mktData'][existing] == 900
+    assert canceled == [1000] and market_data(ib.wrapper) == {900: existing}
+    assert find_ticker_request(ib.wrapper, existing, existing.contract) == 900
     assert (existing.bid, existing.ask) == (1, 2)
 
 
@@ -57,7 +60,7 @@ async def test_bbo_returns_without_snapshot_end_and_keeps_existing_stream(monkey
 async def test_timeout_and_cancellation_release_only_owned_request(monkeypatch, cancel):
     ib, contract = IB(), Stock('SPY', 'SMART', 'USD', conId=100)
     initial_handlers = len(ib.errorEvent)
-    existing = ib.wrapper.startTicker(900, contract, 'mktData')
+    existing = start_market_data(ib.wrapper, 900, contract)
     canceled = []
     monkeypatch.setattr(ib.client, 'getReqId', lambda: 1000)
     monkeypatch.setattr(ib.client, 'cancelMktData', canceled.append)
@@ -72,6 +75,6 @@ async def test_timeout_and_cancellation_release_only_owned_request(monkeypatch, 
         result = await client.request_market_snapshot(contract, snapshot_timeout=.01)
         assert result['timestamp'] is None and result['bid'] is None and result['ask'] is None
         assert result['dataFeed'] == 'UNKNOWN' and result['dataQuality'] == 'UNKNOWN'
-    assert canceled == [1000] and ib.wrapper.reqId2Ticker == {900: existing}
-    assert ib.wrapper._reqId2Contract == {900: contract}
+    assert canceled == [1000] and market_data(ib.wrapper) == {900: existing}
+    assert market_contracts(ib.wrapper) == {900: contract}
     assert len(ib.errorEvent) == initial_handlers

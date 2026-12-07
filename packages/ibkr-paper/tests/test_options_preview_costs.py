@@ -8,7 +8,7 @@ import json
 
 import pytest
 import pytest_asyncio
-from ib_async import IB, ContractDetails, Option, OrderState
+from ib_async import IB, ContractDetails, Option
 
 from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
@@ -25,7 +25,7 @@ from algo_trader_broker_sdk.options import (
 async def native_preview(monkeypatch):
     ib = IB()
     ib.client.connState = ib.client.CONNECTED
-    ib.client._serverVersion = 178
+    ib.client._serverVersion = ib.client.MaxClientVersion
     ib.client.clientId = ib.wrapper.clientId = 40
     monkeypatch.setattr(ib, 'isConnected', lambda: True)
     monkeypatch.setattr(ib, 'managedAccounts', lambda: ['DU-OPTIONS-FIXTURE'])
@@ -60,8 +60,10 @@ async def native_preview(monkeypatch):
     monkeypatch.setattr(ib.client, 'reqAccountUpdatesMulti', account)
     monkeypatch.setattr(ib.client, 'cancelAccountUpdatesMulti', lambda *_: None)
     native_place = ib.client.placeOrder
-    state = OrderState(status='PreSubmitted', initMarginChange='250', commission=1.3,
-                       minCommission=1.0, maxCommission=1.6, commissionCurrency='USD')
+    legacy_fields = dict(status='PreSubmitted', initMarginChange='250', warningText='',
+                         commission=1.3, minCommission=1.0, maxCommission=1.6, commissionCurrency='USD')
+    legacy_state = make_dataclass('LegacyOrderStateFixture', [(name, type(value)) for name, value in legacy_fields.items()])
+    state = legacy_state(**legacy_fields)
     controls = dict(state=state, mutate=None, error=None)
     def summary(req_id, group, tags):
         assert group == 'All' and tags == 'InitMarginReq'
@@ -107,7 +109,7 @@ async def test_native_open_and_reverse_close_keep_exact_request_raw_fees(native_
         assert (cost.min_cash, cost.estimate_cash, cost.max_cash) == ('1', '1.3', '1.6')
         assert cost.field_basis == 'IB_COMMISSION_FIELDS'
         assert cost.coverage == 'EXACT_WHAT_IF_ORDER_ONLY'
-        assert cost.api_version.endswith(';tws_server/178')
+        assert cost.api_version.endswith(f';tws_server/{IB().client.MaxClientVersion}')
         raw = json.loads(cost.raw_evidence_json)
         assert raw['native_fields']['maxCommission'] == '1.6'
         assert 'DU-OPTIONS-FIXTURE' not in cost.raw_evidence_json

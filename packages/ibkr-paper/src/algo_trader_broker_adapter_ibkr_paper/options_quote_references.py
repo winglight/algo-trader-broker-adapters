@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from algo_trader_broker_sdk import BrokerContractError
 from algo_trader_broker_sdk.options import OptionQuote, timestamp
+from .native_requests import start_request, finish_request, request_future
 from .options_calendar import session
 from .options_quotes import amount, size
 from .options_reads import now_wire
@@ -48,7 +49,7 @@ async def last_bbo(adapter, ib, contract, deadline, *, max_wait=None):
         if remaining <= 0:
             return None
         req_id = ib.client.getReqId()
-        future = ib.wrapper.startReq(req_id, contract)
+        future = start_request(ib.wrapper, req_id, contract)
         errors = []
         def error(received_id, code, message, *args):
             if received_id == req_id:
@@ -81,8 +82,8 @@ async def last_bbo(adapter, ib, contract, deadline, *, max_wait=None):
             return None
         finally:
             ib.errorEvent -= error
-            if ib.wrapper._futures.get(req_id) is future:
-                ib.wrapper._endReq(req_id)
+            if request_future(ib.wrapper, req_id) is future:
+                finish_request(ib.wrapper, req_id)
 
 
 def start_reference_reads(adapter, ib, request, contracts, closed, deadline, *, max_wait=None):

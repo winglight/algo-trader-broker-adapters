@@ -14,7 +14,7 @@ from algo_trader_broker_sdk.options_events import (
     OptionExecutionRevision, OptionNativeExecution, OptionNativeFee, OptionNativeInterpretation, OptionNativeLeg, OptionRawEvent,
 )
 
-from .options_account_native import observe_callbacks, raw_bytes, raw_value
+from .options_account_native import completion_status, observe_callbacks, raw_bytes, raw_value
 from .options_reads import native_decimal, now_wire
 
 LOG = logging.getLogger(__name__)
@@ -204,7 +204,8 @@ async def interpret(event, resolve):
         check(order["account"] == native_account and contract["secType"] in {"OPT", "BAG"}
               and not order["whatIf"] and type(order["permId"]) is int and order["permId"] > 0,
               "IB parent status has no exact native account/order")
-        status = STATUS.get(state["status"])
+        native_status = completion_status(state) if kind == "completedOrder" else state["status"]
+        status = STATUS.get(native_status)
         check(status is not None, "IB parent status needs reconciliation")
         if kind == "orderStatus":
             check((state["orderId"], state["clientId"], state["permId"]) ==
@@ -267,7 +268,7 @@ async def interpret(event, resolve):
     else:
         report = raw["report"]
         check(report["execId"] == exec_id and report["currency"] == "USD", "IB commission changed execution or currency")
-        amount = Decimal(str(report["commission"]))
+        amount = Decimal(str(report["commissionAndFees"] if "commissionAndFees" in report else report["commission"]))
         check(amount.is_finite(), "IB commission is unset")
         wire = format(amount, "f")
         wire = wire.rstrip("0").rstrip(".") if "." in wire else wire

@@ -8,6 +8,7 @@ from uuid import uuid4
 from algo_trader_broker_sdk import BrokerContractError
 from algo_trader_broker_sdk.options import OptionMarketSnapshot, OptionQuote, timestamp
 
+from .native_requests import register_ticker, unregister_ticker
 from .options_reads import native_decimal, now_wire
 from .options_greeks import GreekCapture, normalized_greeks
 
@@ -71,8 +72,7 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
             ticks[id(ticker)] = {}
             observations[id(ticker)] = {}
             ticker.updateEvent += update
-            ib.wrapper.reqId2Ticker[req_id] = ticker
-            ib.wrapper._reqId2Contract[req_id] = contract
+            register_ticker(ib.wrapper, req_id, ticker, contract)
             subscriptions.append((req_id, ticker))
             greeks.register(req_id)
             ib.client.reqMktData(req_id, contract, "100,101", False, False, [])
@@ -140,8 +140,7 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
             except Exception as exc:
                 cleanup_error = exc
             finally:
-                ib.wrapper.reqId2Ticker.pop(req_id, None)
-                ib.wrapper._reqId2Contract.pop(req_id, None)
+                unregister_ticker(ib.wrapper, req_id)
                 ib.wrapper.pendingTickers.discard(ticker)
         if cleanup_error is not None:
             raise cleanup_error

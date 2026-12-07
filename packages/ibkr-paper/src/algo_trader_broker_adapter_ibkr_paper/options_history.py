@@ -11,6 +11,7 @@ from algo_trader_broker_sdk.options import (
     OptionHistoryRequest, OptionHistoryPage, OptionBar, OptionTrade, OptionQuote, check, timestamp,
 )
 
+from .native_requests import start_request, finish_request, request_future
 from .options_reads import native_decimal, now_wire
 from .options_quotes import size
 
@@ -35,7 +36,7 @@ async def native_page(adapter, ib, contract, request, start, end):
     await asyncio.sleep(max(0, adapter._option_history_next - loop.time()))
     adapter._option_history_next = loop.time() + 1
     req_id = ib.client.getReqId()
-    future = ib.wrapper.startReq(req_id, contract)
+    future = start_request(ib.wrapper, req_id, contract)
     errors = []
     def error(received_id, code, message, *args):
         if received_id == req_id:
@@ -69,10 +70,10 @@ async def native_page(adapter, ib, contract, request, start, end):
     finally:
         ib.errorEvent -= error
         try:
-            if request.data_kind == "BAR" and req_id in ib.wrapper._futures:
+            if request.data_kind == "BAR" and request_future(ib.wrapper, req_id) is not None:
                 ib.client.cancelHistoricalData(req_id)
         finally:
-            ib.wrapper._endReq(req_id)
+            finish_request(ib.wrapper, req_id)
 
 
 def normalize(row, request, canonical_id, at):

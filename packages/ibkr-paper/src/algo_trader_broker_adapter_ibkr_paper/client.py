@@ -22,6 +22,15 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, T
 from concurrent.futures import ThreadPoolExecutor
 from ib_async import IB, StartupFetch
 from ib_async.objects import ExecutionFilter
+from .native_requests import finish_request, request_future
+from .early_orders import (
+    explicit_early_fields,
+    install_explicit_early_encoding,
+    native_early_fields,
+    require_early_protocol,
+    set_early_fields,
+    track_early_reply_presence,
+)
 from .logging_policy import install_native_logging, mark_expected_scanner_cancellation
 
 from .settings import IBGatewaySettings
@@ -208,8 +217,11 @@ IBKR_ADAPTER_ID = "ibkr_paper"
 
 def _ib_with_stop_session_readback() -> IB:
     ib = IB()
+    install_explicit_early_encoding(ib.client)
+    retain_early_presence = track_early_reply_presence(ib.client)
     wrapper = ib.wrapper
     open_order = wrapper.openOrder
+    completed_order = wrapper.completedOrder
 
     def receive_open_order(order_id, contract, order, state):
         # ib_async only refreshes selected fields on an existing trade.
@@ -219,10 +231,43 @@ def _ib_with_stop_session_readback() -> IB:
             trade = wrapper.trades.get(key)
             if trade is not None:
                 trade.order.outsideRth = order.outsideRth
+        if contract.secType == "STK" and not order.whatIf:
+            retain_early_presence(order)
+            key = wrapper.orderKey(order.clientId, order.orderId, order.permId)
+            trade = wrapper.trades.get(key)
+            if trade is not None:
+                _remember_native_early(trade, order)
         return open_order(order_id, contract, order, state)
 
+    def receive_completed_order(contract, order, state):
+        if contract.secType == "STK" and not order.whatIf:
+            retain_early_presence(order)
+        result = completed_order(contract, order, state)
+        if contract.secType == "STK" and not order.whatIf:
+            trade = wrapper.permId2Trade.get(order.permId)
+            if trade is not None:
+                _remember_native_early(trade, order)
+        return result
+
     wrapper.openOrder = receive_open_order
+    wrapper.completedOrder = receive_completed_order
     return ib
+
+
+def _remember_native_early(trade, order):
+    values = native_early_fields(order)
+    confirmed = {**_confirmed_early_fields(trade), **values}
+    if confirmed:
+        trade._ati_native_early = confirmed
+    for name, value in values.items():
+        setattr(trade.order, name, value)
+
+
+def _confirmed_early_fields(trade):
+    retained = getattr(trade, "_ati_native_early", None)
+    if retained is not None:
+        return retained
+    return native_early_fields(getattr(trade, "serverOrder", None))
 
 
 class IBAsyncClient:
@@ -1724,15 +1769,16 @@ class IBAsyncClient:
     async def _read_all_open_orders(self) -> list[Any]:
         """Require a completed download, including orders from other clients."""
         async def read(ib: IB) -> list[Any]:
-            if "openOrders" in ib.wrapper._futures:
+            if request_future(ib.wrapper, "openOrders") is not None:
                 raise IBConnectionError("Native open-order download already in progress")
             request = ib.reqAllOpenOrdersAsync()
             try:
-                trades = await asyncio.wait_for(request, timeout=4)
+                waiter = asyncio.shield(request) if hasattr(ib.wrapper, "requests") else request
+                trades = await asyncio.wait_for(waiter, timeout=4)
                 return [trade for trade in trades if not trade.order.whatIf]
             finally:
-                if ib.wrapper._futures.get("openOrders") is request:
-                    ib.wrapper._endReq("openOrders")
+                if request_future(ib.wrapper, "openOrders") is request:
+                    finish_request(ib.wrapper, "openOrders")
 
         async with self._open_orders_lock:
             return await self._read_connected_session(read)
@@ -1747,7 +1793,7 @@ class IBAsyncClient:
         """Retrieve open orders from IB and convert them into trade updates."""
 
         async def fetch(ib: IB) -> list[TradeUpdate]:
-            in_progress = getattr(ib.wrapper, "_futures", {}).get("openOrders")
+            in_progress = request_future(ib.wrapper, "openOrders")
             if in_progress is not None:
                 await asyncio.wait_for(asyncio.shield(in_progress), timeout=4)
             method = getattr(ib, "reqOpenOrdersAsync", None)
@@ -1934,7 +1980,7 @@ class IBAsyncClient:
 
             try:
                 from .options_account_native import wait_completed_orders
-                pending=getattr(ib.wrapper,'_futures',{}).get('completedOrders')
+                pending=request_future(ib.wrapper, "completedOrders")
                 # IB gives this stream no request ID. Reuse the existing full
                 # download instead of replacing a native account reader's
                 # Future and leaving it permanently unresolved.
@@ -2124,7 +2170,7 @@ class IBAsyncClient:
                 # ib_async leaves a canceled historical Future in its wrapper.
                 # End only this finite read; late callbacks are then ignored.
                 wrapper = getattr(ib, 'wrapper', None)
-                if isinstance(request, asyncio.Future) and wrapper is not None:
+                if isinstance(request, asyncio.Future) and hasattr(wrapper, "_futures"):
                     for request_id, future in list(wrapper._futures.items()):
                         if future is request:
                             wrapper._endReq(request_id)
@@ -2785,6 +2831,9 @@ class IBAsyncClient:
             order = await self._copy_working_stop(ib, contract, order)
         if order.orderId and order.orderType == "LMT" and order.openClose == "O":
             contract, order = await self._copy_working_entry_limit(ib, contract, order)
+        early_fields = explicit_early_fields(order)
+        if early_fields:
+            require_early_protocol(ib.client, early_fields)
         if self._trade_update_handler is not None:
             self._install_order_listeners(ib)
         if self._account_update_handler is not None:
@@ -2822,6 +2871,7 @@ class IBAsyncClient:
                 break
             modified = copy.copy(existing)
             modified.lmtPrice = requested.lmtPrice
+            set_early_fields(modified, explicit_early_fields(requested))
             return native, modified
         raise IBOrderError("Working entry limit could not be verified before modification")
 
@@ -2844,6 +2894,7 @@ class IBAsyncClient:
             modified.totalQuantity = requested.totalQuantity
             if requested.orderType == "STP LMT":
                 modified.lmtPrice = requested.lmtPrice
+            set_early_fields(modified, explicit_early_fields(requested))
             return modified
         raise IBOrderError("Working stop could not be verified before modification")
 
@@ -2911,6 +2962,7 @@ class IBAsyncClient:
             avg_fill_price=_optional_float(getattr(status, "avgFillPrice", None)) if status else None,
             contract=_contract_to_dict(getattr(trade, "contract", contract)),
             perm_id=perm_id,
+            native_early=_confirmed_early_fields(trade) if contract.secType == "STK" else None,
         )
 
     async def _await_ib_update(self, ib: IB, deadline: float) -> None:
@@ -4018,6 +4070,7 @@ def _trade_to_update(
     status = getattr(trade, "orderStatus", None)
     order = getattr(trade, "order", None)
     contract = getattr(trade, "contract", None)
+    confirmed_early = _confirmed_early_fields(trade) if getattr(contract, "secType", None) == "STK" else {}
     commission_report_data = (
         commission_report if commission_report is not None else getattr(trade, "commissionReport", None)
     )
@@ -4040,7 +4093,7 @@ def _trade_to_update(
         adapter_execution_id=(str(_safe_get(getattr(fill, "execution", None), "execId")) if fill is not None and _safe_get(getattr(fill, "execution", None), "execId") not in (None, "") else None),
         adapter_metadata={
             "schemaVersion": 1,
-            "native": {"openClose": str(_safe_get(order, "openClose") or "")},
+            "native": {"openClose": str(_safe_get(order, "openClose") or ""), **confirmed_early},
         },
         status=_safe_get(status, "status"),
         filled=_optional_float(_safe_get(status, "filled")),
@@ -4058,9 +4111,13 @@ def _trade_to_update(
         client_order_id=client_order_id,
     )
 
+    native_order = _order_to_dict(order)
+    for name in native_early_fields(order):
+        native_order.pop(name, None)
+    native_order.update(confirmed_early)
     message: dict[str, Any] = {
         "source": source,
-        "order": _order_to_dict(order),
+        "order": native_order,
         "status": _order_status_to_dict(status),
         "contract": _contract_to_dict(contract),
         "commissionReport": _commission_report_to_dict(commission_report_data),
@@ -4793,6 +4850,8 @@ def _order_to_dict(order: Any) -> dict[str, Any]:
         "auxPrice",
         "tif",
         "outsideRth",
+        "includeEarly",
+        "conditionsIncludeEarly",
         "account",
     ]
     result: dict[str, Any] = {}

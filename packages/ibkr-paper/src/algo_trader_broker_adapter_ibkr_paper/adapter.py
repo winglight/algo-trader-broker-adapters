@@ -84,7 +84,7 @@ def _map_ib_order_result(result: Any, *, open_close: str | None) -> OrderResult:
         contract=dict(result.contract or {}),
         adapter_metadata={
             "schemaVersion": 1,
-            "native": {"openClose": open_close or ""},
+            "native": {"openClose": open_close or "", **(getattr(result, "native_early", None) or {})},
             "diagnostics": (
                 {"initialNativeStatus": native_status}
                 if status != native_status
@@ -444,6 +444,18 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
 
         payload = asdict(request)
         adapter_parameters = payload.pop("adapter_parameters", {})
+        for native, field in (("includeEarly", "include_early"),
+                              ("conditionsIncludeEarly", "conditions_include_early")):
+            if native in adapter_parameters:
+                value = adapter_parameters.pop(native)
+                if type(value) is not bool or request.currency.strip().upper() != "USD":
+                    raise BrokerOrderError(f"{native} requires a Boolean for a USD stock order",
+                                           code="invalid_adapter_parameters")
+                payload[field] = value
+        if payload.get("include_early") is True and request.exchange.strip().upper() != "SMART":
+            raise BrokerOrderError("includeEarly requires SMART stock routing", code="invalid_adapter_parameters")
+        if request.exchange.strip().upper() == "EARLY" and request.outside_rth is True:
+            raise BrokerOrderError("Direct EARLY routing does not accept outsideRth", code="invalid_adapter_parameters")
         if adapter_parameters:
             raise BrokerOrderError(
                 "IBKR Paper does not accept unrecognized adapter_parameters",
@@ -587,6 +599,9 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         if not self._connection_is_healthy():
             try:
                 await asyncio.wait_for(self.reconnect(reason=reason), timeout=5.0)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
             except Exception:
                 pass
         raise BrokerConnectionError(

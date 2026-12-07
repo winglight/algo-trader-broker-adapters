@@ -15,6 +15,12 @@ from algo_trader_broker_sdk.options_bars import (
 )
 from algo_trader_broker_sdk.options_calendar import OptionCalendarQuery
 
+from .native_requests import (
+    finish_request,
+    register_historical_stream,
+    start_request,
+    unregister_historical_stream,
+)
 from .exceptions import IBMarketDataError
 from .options_history import normalize
 from .options_reads import now_wire
@@ -172,8 +178,8 @@ class NativeBars:
             self.rows = BarDataList()
             self.rows.reqId = self.req_id
             self.rows.contract = self.contract
-            self.future = ib.wrapper.startReq(self.req_id, self.contract, container=self.rows)
-            ib.wrapper.startSubscription(self.req_id, self.rows, self.contract)
+            self.future = start_request(ib.wrapper, self.req_id, self.contract, container=self.rows)
+            register_historical_stream(ib.wrapper, self.req_id, self.rows, self.contract)
             self.rows.updateEvent += changed
             ib.client.reqHistoricalData(self.req_id, self.contract, '', '1 D', '1 min',
                                         'TRADES', False, 2, True, [])
@@ -221,8 +227,8 @@ class NativeBars:
                     raise BrokerConnectionError('IB native bar cancellation failed') from exc
                 finally:
                     if self.rows is not None:
-                        ib.wrapper.endSubscription(self.rows)
-                    ib.wrapper._endReq(self.req_id)
+                        unregister_historical_stream(ib.wrapper, self.rows)
+                    finish_request(ib.wrapper, self.req_id)
 
 
 

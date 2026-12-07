@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import is_dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
@@ -101,8 +102,9 @@ def position_cost(row, portfolio, account, *, base_usd):
         # do not certify an ambiguous avgCost unit for other positions.
         unit = matches[0] if len(matches) == 1 else "CASH_TOTAL"
         value = cost if len(matches) == 1 else signed_decimal(cash)
+        portfolio_sample = portfolio if is_dataclass(portfolio) else portfolio._asdict()
         proof = dict(source="IB_POSITION_COST_SAMPLE", rule="native-portfolio-cost-v1", account=account,
-            position=row, portfolio=raw_value(portfolio._asdict()), retrieved_at=now_wire(),
+            position=row, portfolio=raw_value(portfolio_sample), retrieved_at=now_wire(),
             cost_cash=signed_decimal(cash), raw_cost_value=value, raw_cost_unit=unit,
             basis="AVG_COST_UNIT_MATCH" if len(matches) == 1 else "PORTFOLIO_VALUE_MINUS_UNREALIZED_PNL")
         return value, unit, proof

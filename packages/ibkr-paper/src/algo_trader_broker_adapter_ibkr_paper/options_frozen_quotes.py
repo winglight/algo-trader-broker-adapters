@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from algo_trader_broker_sdk.options import OptionMarketSnapshot, OptionQuote, check
 
+from .native_requests import find_ticker_request, retain_quote_observations
 from .options_greeks import GreekCapture, normalized_greeks
 from .options_quotes import amount, capture_observations, size
 from .options_reads import now_wire
@@ -25,6 +26,7 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
     observations, native_greeks = {}, {}
     if selected:
         ib = IB()
+        retain_quote_observations(ib.wrapper)
         greeks = GreekCapture(ib)
         changed = asyncio.Event()
         started = datetime.now(timezone.utc)
@@ -46,7 +48,7 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 ib.reqMarketDataType(2)
                 for binding, contract in selected:
                     ticker = ib.reqMktData(contract, '', False, False)
-                    req_id = ib.wrapper.ticker2ReqId['mktData'][ticker]
+                    req_id = find_ticker_request(ib.wrapper, ticker, contract)
                     greeks.register(req_id)
                     rows.append((binding, ticker, req_id))
                 while any(frozen_book(ticker) is None for _, ticker, _ in rows):

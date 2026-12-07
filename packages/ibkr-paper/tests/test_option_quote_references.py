@@ -3,6 +3,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as N
 import asyncio
 import pytest
+
+from ._native_fixture import market_data, requests, settle_request, start_market_data
+from algo_trader_broker_adapter_ibkr_paper.native_requests import start_request
 from ib_async import IB, Option
 from algo_trader_broker_sdk.options import OptionMarketSnapshot, OptionQuote
 from algo_trader_broker_adapter_ibkr_paper.options_quote_references import closed_bindings, last_bbo, with_references
@@ -85,12 +88,12 @@ async def test_latest_paired_native_quote_keeps_source_time_and_never_uses_remov
             N(time=source,priceBid=1.9,priceAsk=2,sizeBid=1,sizeAsk=1),
             N(time=source+timedelta(seconds=1),priceBid=0,priceAsk=0,sizeBid=0,sizeAsk=0),
             N(time=now+timedelta(days=1),priceBid=9,priceAsk=10,sizeBid=1,sizeAsk=1)]
-        ib.wrapper._endReq(req_id,result=rows)
+        settle_request(ib.wrapper, req_id,result=rows)
     monkeypatch.setattr(ib.client,'reqHistoricalTicks',receive)
     value=await last_bbo(a,ib,contract,asyncio.get_running_loop().time()+1)
     assert value == ('1.9','2',1,1,source)
     assert await last_bbo(a,ib,contract,asyncio.get_running_loop().time()+1) == value
-    assert len(calls)==1 and not ib.wrapper._futures
+    assert len(calls)==1 and not requests(ib.wrapper)
 
 
 @pytest.mark.asyncio
@@ -99,13 +102,13 @@ async def test_timeout_cleans_only_owned_request_and_never_upgrades_execution(mo
     contract=N(conId=123)
     monkeypatch.setattr(ib.client,'getReqId',lambda: 41)
     monkeypatch.setattr(ib.client,'reqHistoricalTicks',lambda *args: None)
-    other=ib.wrapper.startReq(40)
+    other=start_request(ib.wrapper, 40)
     assert await last_bbo(a,ib,contract,asyncio.get_running_loop().time()+.01) is None
-    assert ib.wrapper._futures == {40:other}
+    assert requests(ib.wrapper) == {40:other}
     request=N(purpose='ENTRY')
     snapshot=OptionMarketSnapshot('read',(),(CID,),False,0,datetime.now(timezone.utc).isoformat().replace('+00:00','Z'))
     assert await with_references(a,ib,request,[],snapshot,{CID},0) is snapshot
-    ib.wrapper._endReq(40)
+    settle_request(ib.wrapper, 40)
 
 
 @pytest.mark.asyncio
@@ -121,7 +124,7 @@ async def test_silent_contract_releases_reference_slot_for_the_next_strike(monke
         sent.append(contract.conId)
         if contract.conId == 2:
             row = N(time=at, priceBid=1.9, priceAsk=2, sizeBid=1, sizeAsk=1)
-            ib.wrapper._endReq(req_id, result=[row])
+            settle_request(ib.wrapper, req_id, result=[row])
 
     monkeypatch.setattr(ib.client, 'reqHistoricalTicks', historical)
     deadline = asyncio.get_running_loop().time() + 1
@@ -129,7 +132,7 @@ async def test_silent_contract_releases_reference_slot_for_the_next_strike(monke
         last_bbo(a, ib, N(conId=1), deadline, max_wait=.01),
         last_bbo(a, ib, N(conId=2), deadline, max_wait=.01)), .5)
     assert sent == [1, 2] and silent is None and quote == ('1.9','2',1,1,at)
-    assert not ib.wrapper._futures
+    assert not requests(ib.wrapper)
 
 
 @pytest.mark.asyncio
@@ -299,7 +302,7 @@ async def test_closed_research_finishes_when_metrics_arrive_without_live_book(mo
         assert (quote.iv_decimal, quote.delta) == ('0.25', '0.55') and quote.greeks_as_of
     else:
         assert quote.greeks_as_of is None
-    assert cancelled == [41] and not ib.wrapper.reqId2Ticker
+    assert cancelled == [41] and not market_data(ib.wrapper)
 
 
 @pytest.mark.asyncio
@@ -329,7 +332,7 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
         def reqMktData(self, contract, *args):
             calls.append(contract.right)
             req_id = len(calls)
-            ticker = self.wrapper.startTicker(req_id, contract, 'mktData')
+            ticker = start_market_data(self.wrapper, req_id, contract)
             def publish():
                 self.wrapper.lastTime = datetime.now(timezone.utc)
                 self.wrapper.marketDataType(req_id, 2 if contract.right == 'C' else 1)

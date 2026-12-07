@@ -5,6 +5,9 @@ from types import SimpleNamespace as N
 
 import pytest
 
+from ._native_fixture import market_contracts, requests, settle_request
+from algo_trader_broker_adapter_ibkr_paper.native_requests import start_request
+
 from algo_trader_broker_adapter_ibkr_paper.adapter import IBKRPaperAdapter
 from algo_trader_broker_adapter_ibkr_paper.client import _build_historical_tick, _build_tick_by_tick, IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
@@ -76,7 +79,7 @@ async def test_actual_client_callback_discards_missing_clock_and_requests_native
 async def test_canceled_native_read_releases_only_its_own_wrapper_request(monkeypatch,cancel):
     from ib_async import IB,Stock
     ib=IB();stock=Stock('QQQ','SMART','USD')
-    other=ib.wrapper.startReq(900,stock)
+    other=start_request(ib.wrapper, 900,stock)
     requested=asyncio.Event()
     monkeypatch.setattr(ib.client,'getReqId',lambda:1000)
     monkeypatch.setattr(ib.client,'reqHistoricalTicks',lambda *args:requested.set())
@@ -90,11 +93,12 @@ async def test_canceled_native_read_releases_only_its_own_wrapper_request(monkey
         with pytest.raises(asyncio.CancelledError):await task
     else:
         with pytest.raises(TimeoutError):await asyncio.wait_for(task,.01)
-    assert ib.wrapper._futures=={900:other}
-    assert 1000 not in ib.wrapper._results and 1000 not in ib.wrapper._reqId2Contract
+    assert requests(ib.wrapper)=={900:other}
+    if hasattr(ib.wrapper, "_results"):
+        assert 1000 not in ib.wrapper._results and 1000 not in market_contracts(ib.wrapper)
     ib.wrapper.historicalTicksBidAsk(1000,[],True)
-    assert ib.wrapper._futures=={900:other}
-    ib.wrapper._endReq(900)
+    assert requests(ib.wrapper)=={900:other}
+    settle_request(ib.wrapper, 900)
 
 
 @pytest.mark.asyncio

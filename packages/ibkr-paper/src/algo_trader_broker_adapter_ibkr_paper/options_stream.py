@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from algo_trader_broker_sdk import BrokerConnectionError
 from algo_trader_broker_sdk.options import QuoteSubscription, check
 
+from .native_requests import register_ticker, unregister_ticker
 from .options_quotes import amount, size, quote_from_sides, capture_observations
 from .options_reads import FEED
 from .options_greeks import GreekCapture
@@ -64,8 +65,7 @@ async def stream_quotes(adapter, request):
             subscriptions[req_id] = (binding, ticker)
             ticker_requests[id(ticker)] = req_id
             greeks.register(req_id)
-            ib.wrapper.reqId2Ticker[req_id] = ticker
-            ib.wrapper._reqId2Contract[req_id] = contract
+            register_ticker(ib.wrapper, req_id, ticker, contract)
             ib.client.reqMktData(req_id, contract, "100,101", False, False, [])
         while True:
             await adapter._option_read(request, current)
@@ -95,8 +95,7 @@ async def stream_quotes(adapter, request):
             except Exception as exc:
                 cleanup_error = exc
             finally:
-                ib.wrapper.reqId2Ticker.pop(req_id, None)
-                ib.wrapper._reqId2Contract.pop(req_id, None)
+                unregister_ticker(ib.wrapper, req_id)
                 ib.wrapper.pendingTickers.discard(ticker)
         if cleanup_error is not None:
             raise cleanup_error
