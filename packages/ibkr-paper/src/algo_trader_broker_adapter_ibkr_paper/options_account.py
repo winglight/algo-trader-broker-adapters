@@ -215,9 +215,11 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             from .options_account_orders import option_working_orders
             option_orders, order_reasons, order_asset_refs = await option_working_orders(
                 adapter, ib, bound, working, retain=retain)
-            # Both volatile sources follow execution/contract collection.
-            # Their request IDs and callback methods are independent. Join
-            # both even on failure; retain each actual callback's source time.
+            from .cash_account import collect
+            cash = await collect(bound.native_account_ref, working, completed, fills, retain=retain)
+            # Archive historical cash evidence before starting the freshness clock.
+            # Funds and positions use independent request IDs and callbacks.
+            # Join both even on failure and retain their original source times.
             sources = await asyncio.gather(
                 positions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
                 account_values(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
@@ -301,8 +303,6 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
                 reasons.append("NATIVE_ORDER_PERM_ID_PENDING")
         if unresolved:
             reasons.append("UNRESOLVED_OPTION_POSITIONS")
-        from .cash_account import collect
-        cash = await collect(bound.native_account_ref, working, completed, fills, retain=retain)
         stock_ref = await retain(inventory)
         stock_inventory = make_stock_inventory('IB_POSITION_MULTI',tuple(stocks),not stock_reasons,
             tuple(sorted(set(stock_reasons))),inventory['completed_at'],inventory['completed_at'],stock_ref)

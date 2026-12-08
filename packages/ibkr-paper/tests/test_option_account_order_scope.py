@@ -171,14 +171,17 @@ async def test_account_snapshot_keeps_all_raw_orders_and_collects_funds_after_ba
         from algo_trader_broker_adapter_ibkr_paper.options_account_native import CompletedOrderHistoryUnavailable
         failure = CompletedOrderHistoryUnavailable('Startup download cancelled') if history_failure == 'cancelled' else asyncio.TimeoutError()
         monkeypatch.setattr(options_account, "completed_orders", AsyncMock(side_effect=failure))
-    monkeypatch.setattr(options_account,"executions",AsyncMock(return_value=dict(executions=[])))
+    executions = dict(source="IB_EXECUTIONS", executions=[])
+    monkeypatch.setattr(options_account,"executions",AsyncMock(return_value=executions))
     monkeypatch.setattr(options_account,"account_values",values)
     async def retain_raw(raw):
         ref=sha256(raw).hexdigest()
         archived[ref]=json.loads(raw)
+        if archived[ref] == executions:
+            calls.append("archive-executions")
         return ref
     state = await options_account.account_state(adapter, bound.scope, retain_evidence=retain_raw)
-    assert calls == (["bag-leg","bag-leg","funds"] if with_option_bag else ["funds"])
+    assert calls == (["bag-leg", "bag-leg"] if with_option_bag else []) + ["archive-executions", "funds"]
     assert [(ref.broker_order_session_key,ref.broker_order_id) for ref in state.open_order_refs] == ([("IBKR_PERM_ID","19002")] if with_option_bag else [])
     assert "NATIVE_ORDER_PERM_ID_PENDING" not in state.quality_reasons
     assert (state.cash_available,state.option_buying_power) == ("9000","8000")
