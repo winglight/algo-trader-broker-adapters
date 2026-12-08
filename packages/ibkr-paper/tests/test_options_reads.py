@@ -719,6 +719,13 @@ async def market_data_flow(adapter, ib, snapshot_request, monkeypatch, *, calend
                for row in calendar.sessions)
     assert all(row.broker_entry_cutoff_at == row.broker_close_cutoff_at == row.session_close_at
         and row.exercise_cutoff_at is None and not row.reason_codes for row in calendar.sessions)
+    async def unexpected_contract_read(_):
+        raise AssertionError('The preloaded calendar must serve the order without another native request')
+
+    with monkeypatch.context() as cached:
+        cached.setattr(ib, 'reqContractDetailsAsync', unexpected_contract_read)
+        assert await adapter.option_calendar(request) == calendar
+        assert (await adapter.option_calendar(replace(request, trade_date='2026-10-09'))).sessions[0].broker_close_cutoff_at == '2026-10-09T17:00:00Z'
     closed = await adapter.option_calendar(replace(request, trade_date="2026-10-10"))
     assert all(not row.is_trading_day and row.reason_codes == ('MARKET_CLOSED',)
                and row.broker_close_cutoff_at is None for row in closed.sessions)

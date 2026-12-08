@@ -62,16 +62,45 @@ async def read_calendar(adapter, request):
     check(type(request) is OptionCalendarQuery, "Expected an exact option calendar query")
     async def read(ib, bound):
         contracts = adapter._option_bound_contracts(request)
-        sessions, evidence = [], []
-        for binding, contract in zip(request.bindings, contracts):
-            details = await asyncio.wait_for(ib.reqContractDetailsAsync(contract), adapter._qualification_timeout)
-            check(len(details) == 1 and details[0].contract == contract, "IB calendar contract changed")
-            detail = details[0]
-            sessions.append(session(binding, detail, request))
-            evidence.append(dict(conId=contract.conId, tradingHours=detail.tradingHours,
-                                 liquidHours=detail.liquidHours, timeZoneId=detail.timeZoneId))
-        observed = now_wire()
-        expires = (timestamp(observed) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+        connection = getattr(adapter, '_option_connection', None)
+        if getattr(adapter, '_option_calendar_connection', None) != connection or not hasattr(adapter, '_option_calendar_rows'):
+            adapter._option_calendar_connection = connection
+            adapter._option_calendar_rows, adapter._option_calendar_reads = {}, {}
+        cache, pending = adapter._option_calendar_rows, adapter._option_calendar_reads
+
+        async def contract_hours(contract):
+            key = contract.conId, contract.exchange
+            current = cache.get(key)
+            if current is not None and timestamp(now_wire()) + timedelta(seconds=20) < current[2]:
+                return current
+
+            async def fetch():
+                details = await asyncio.wait_for(ib.reqContractDetailsAsync(contract), adapter._qualification_timeout)
+                check(len(details) == 1 and details[0].contract == contract, "IB calendar contract changed")
+                observed = now_wire()
+                result = details[0], observed, timestamp(observed) + timedelta(minutes=5)
+                cache[key] = result
+                if len(cache) > 2048:
+                    cache.pop(next(iter(cache)))
+                return result
+
+            task = pending.get(key)
+            if task is None:
+                task = pending[key] = asyncio.create_task(fetch())
+                def finished(completed):
+                    pending.pop(key, None)
+                    if not completed.cancelled():
+                        completed.exception()
+                task.add_done_callback(finished)
+            return await asyncio.shield(task)
+
+        hours = await asyncio.gather(*(contract_hours(contract) for contract in contracts))
+        sessions = [session(binding, detail, request) for binding, (detail, _, _) in zip(request.bindings, hours)]
+        evidence = [dict(conId=contract.conId, tradingHours=detail.tradingHours,
+                         liquidHours=detail.liquidHours, timeZoneId=detail.timeZoneId)
+                    for contract,(detail, _, _) in zip(contracts, hours)]
+        observed = max((observed for _,observed,_ in hours),key=timestamp)
+        expires = min(expires for _,_,expires in hours).isoformat().replace("+00:00", "Z")
         revision = "ib-native-sessions-v1:" + sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
         return OptionCalendar(bound.scope, request.trade_date, "America/New_York", observed, expires,
             revision, (OptionCalendarSource(SOURCE, observed, observed, expires, revision),), tuple(sessions))
