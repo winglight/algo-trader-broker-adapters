@@ -113,6 +113,7 @@ class IBOptionReads:
         self._option_connection = None
         self._option_catalog = OrderedDict()
         self._option_pages = OrderedDict()
+        self._option_expiry_pages = OrderedDict()
         self._option_catalog_reads = asyncio.Semaphore(8)
         self._option_bulk_catalog_reads = asyncio.Semaphore(6)
         self._option_parameters = OrderedDict()
@@ -153,6 +154,7 @@ class IBOptionReads:
                 entry.task.cancel()
             self._option_catalog.clear()
             self._option_pages.clear()
+            self._option_expiry_pages.clear()
             self._option_parameters.clear()
             self._option_flex_pages.clear()
             self._option_history_pages.clear()
@@ -262,8 +264,69 @@ class IBOptionReads:
             self._option_catalog.popitem(last=False)
         return binding
 
+    async def _listed_expiry_page(self, ib, bound, request):
+        from ib_async import Option
+        from ib_async.wrapper import RequestError
+
+        query = replace(request, cursor=None)
+        if request.cursor is None:
+            under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+            native_expiry = request.expiry_from.replace('-', '')
+            if native_expiry not in chain.expirations:
+                return ContractPage((), None, True, now_wire())
+            # IB's parameter response pools strikes across expiries. An exact
+            # expiry contract-details query returns the actual listed pairs.
+            instrument = Option(request.underlying, native_expiry, right=request.right or '',
+                                exchange='SMART', multiplier='100', currency='USD', tradingClass=request.underlying)
+            try:
+                async with self._option_catalog_reads:
+                    details = await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout)
+            except RequestError as error:
+                if error.code != 200 or 'no security definition' not in error.message.lower():
+                    raise
+                return ContractPage((), None, True, now_wire())
+            check(len(details) <= 10000, 'Narrow the IB contract query bounds')
+            exact = {}
+            for detail in details:
+                try:
+                    contract = contract_from_details(detail, request.underlying, under_id)
+                except BrokerContractError:
+                    continue  # Adjusted contracts and non-SMART routes are outside this universe.
+                if contract.key.expiry != request.expiry_from or request.right and contract.key.right != request.right:
+                    continue
+                previous = exact.get(contract)
+                check(previous is None or previous.contract.conId == detail.contract.conId,
+                      'IB expiry catalog returned ambiguous native contracts')
+                exact[contract] = detail
+            check(not details or bool(exact), 'IB expiry catalog returned no valid standard contracts')
+            ordered = sorted(exact, key=lambda contract: (Decimal(contract.key.strike), contract.key.right))
+            entries = tuple((contract, self._remember_contract(bound, exact[contract], contract)) for contract in ordered)
+            observed = now_wire()
+            offset, expires = 0, timestamp(observed) + timedelta(minutes=2)
+        else:
+            page = self._option_expiry_pages.get(request.cursor)
+            check(page is not None and page[0] == query and timestamp(now_wire()) < page[4],
+                  'Invalid or expired IB catalog cursor')
+            _, entries, offset, observed, expires = page
+
+        contracts, bindings = [], []
+        for contract, binding in entries[offset:offset + request.limit]:
+            contracts.append(contract)
+            bindings.append(binding)
+        offset += request.limit
+        cursor = None
+        if offset < len(entries):
+            cursor = str(uuid4())
+            self._option_expiry_pages[cursor] = (query, entries, offset, observed, expires)
+            while len(self._option_expiry_pages) > 32:
+                self._option_expiry_pages.popitem(last=False)
+        return ContractPage(tuple(contracts), cursor, cursor is None, observed, bindings=tuple(bindings))
+
     async def list_option_contracts(self, request):
         check(type(request) is OptionContractQuery, "Expected an exact option contract query")
+        if (not request.expirations_only and request.expiry_from == request.expiry_to
+                and request.strike_min is None and request.strike_max is None and request.strike_center is None):
+            return await self._option_read(request, lambda ib, bound: self._listed_expiry_page(ib, bound, request))
 
         async def read(ib, bound):
             query = asdict(request)

@@ -73,6 +73,61 @@ async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unbounded_exact_expiry_pages_actual_listings_without_qualifying_guessed_strikes(monkeypatch):
+    from types import SimpleNamespace
+    from ib_async.wrapper import RequestError
+
+    scope = OptionScope('options/1.0', 'a' * 64, 'fixture-profile', 1, 'fixture-account', 'paper')
+    adapter = IBKRPaperAdapter({})
+    calls = []
+    error_code = None
+
+    def detail(strike, right, identity, expiry='20261211', root='NVDA'):
+        return ContractDetails(contract=Option('NVDA', expiry, strike, right, 'SMART', multiplier='100',
+            currency='USD', tradingClass=root, conId=identity,
+            localSymbol=f'{root:<6}{expiry[2:]}{right}{int(strike * 1000):08d}'),
+            underConId=100, underSymbol='NVDA', underSecType='STK', validExchanges='SMART,CBOE', minTick=.01)
+
+    async def contract_details(instrument):
+        calls.append(instrument)
+        assert (instrument.symbol, instrument.lastTradeDateOrContractMonth, instrument.strike, instrument.right,
+                instrument.exchange, instrument.currency, instrument.multiplier, instrument.tradingClass) == (
+                    'NVDA', '20261211', 0, '', 'SMART', 'USD', '100', 'NVDA')
+        if error_code:
+            raise RequestError(1, error_code, 'No security definition has been found for the request')
+        return [detail(150, 'P', 3), detail(140, 'C', 1), detail(145, 'C', 2), detail(140, 'C', 1),
+                detail(143, 'P', 4, root='NVDA1'), detail(145, 'P', 5, expiry='20261218')]
+
+    async def connection(_, operation):
+        return await operation(SimpleNamespace(reqContractDetailsAsync=contract_details), SimpleNamespace(scope=scope))
+
+    async def parameters(_, symbol):
+        assert symbol == 'NVDA'
+        return 100, OptionChain('SMART', '100', 'NVDA', '100', {'20261211', '20261218'}, {1., 140., 145., 150., 999.})
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', parameters)
+    query = OptionContractQuery(**asdict(scope), underlying='NVDA', expiry_from='2026-12-11',
+        expiry_to='2026-12-11', strike_min=None, strike_max=None, right=None, cursor=None, limit=2)
+    first = await adapter.list_option_contracts(query)
+    assert first.next_cursor and not first.complete
+    with pytest.raises(BrokerContractError, match='Invalid or expired IB catalog cursor'):
+        await adapter.list_option_contracts(replace(query, limit=1, cursor=first.next_cursor))
+    last = await adapter.list_option_contracts(replace(query, cursor=first.next_cursor))
+    assert len(calls) == 1
+    assert last.next_cursor is None and last.complete and last.observed_at == first.observed_at
+    assert [(c.key.strike, c.key.right) for c in (*first.contracts, *last.contracts)] == [
+        ('140', 'C'), ('145', 'C'), ('150', 'P')]
+    assert [binding.broker_contract_id for binding in (*first.bindings, *last.bindings)] == ['1', '2', '3']
+    error_code = 200
+    empty = await adapter.list_option_contracts(query)
+    assert empty.complete and not empty.contracts and empty.next_cursor is None
+    error_code = 321
+    with pytest.raises(RequestError):
+        await adapter.list_option_contracts(query)
+
+
+@pytest.mark.asyncio
 async def test_cash_secured_put_native_capability(monkeypatch):
     from types import SimpleNamespace
     scope = OptionScope('options/1.0', 'a'*64, 'fixture-profile', 1, 'fixture-account', 'paper')
