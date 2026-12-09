@@ -12,7 +12,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import logging
 import re
+from time import perf_counter
 from uuid import uuid4
 
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError
@@ -29,6 +31,8 @@ STANDARD_RULE = "ib-spy-qqq-standard-occ-v1"
 STANDARD_SOURCE = "https://www.cboe.com/exchange-traded-stock/etp-options-spec"
 STANDARD_CHECKED_AT = "2026-10-08"
 FEED = "IBKR_LIVE"
+LOG = logging.getLogger(__name__)
+CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
 # Penny prices: https://listingcenter.nasdaq.com/RuleBook/Nasdaq/rules/nasdaq-options-3
@@ -264,13 +268,13 @@ class IBOptionReads:
             self._option_catalog.popitem(last=False)
         return binding
 
-    async def _listed_expiry_page(self, ib, bound, request):
+    async def _listed_expiry_page(self, ib, bound, request, *, parameters=None):
         from ib_async import Option
         from ib_async.wrapper import RequestError
 
         query = replace(request, cursor=None)
         if request.cursor is None:
-            under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+            under_id, chain = parameters if parameters is not None else await self._option_chain_parameters(ib, request.underlying)
             native_expiry = request.expiry_from.replace('-', '')
             if native_expiry not in chain.expirations:
                 return ContractPage((), None, True, now_wire())
@@ -278,15 +282,21 @@ class IBOptionReads:
             # expiry contract-details query returns the actual listed pairs.
             instrument = Option(request.underlying, native_expiry, right=request.right or '',
                                 exchange='SMART', multiplier='100', currency='USD', tradingClass=request.underlying)
+            started = perf_counter()
             try:
                 async with self._option_catalog_reads:
+                    dispatched = perf_counter()
                     details = await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout)
+                    received = perf_counter()
             except RequestError as error:
                 if error.code != 200 or 'no security definition' not in error.message.lower():
                     raise
                 return ContractPage((), None, True, now_wire())
             check(len(details) <= 10000, 'Narrow the IB contract query bounds')
             exact = {}
+            matches_expiry = False
+            low = Decimal(request.strike_min) if request.strike_min is not None else None
+            high = Decimal(request.strike_max) if request.strike_max is not None else None
             for detail in details:
                 try:
                     contract = contract_from_details(detail, request.underlying, under_id)
@@ -294,13 +304,26 @@ class IBOptionReads:
                     continue  # Adjusted contracts and non-SMART routes are outside this universe.
                 if contract.key.expiry != request.expiry_from or request.right and contract.key.right != request.right:
                     continue
+                matches_expiry = True
+                strike = Decimal(contract.key.strike)
+                if (low is not None and strike < low) or (high is not None and strike > high):
+                    continue
                 previous = exact.get(contract)
                 check(previous is None or previous.contract.conId == detail.contract.conId,
                       'IB expiry catalog returned ambiguous native contracts')
                 exact[contract] = detail
-            check(not details or bool(exact), 'IB expiry catalog returned no valid standard contracts')
-            ordered = sorted(exact, key=lambda contract: (Decimal(contract.key.strike), contract.key.right))
+            check(not details or matches_expiry, 'IB expiry catalog returned no valid standard contracts')
+            center = Decimal(request.strike_center) if request.strike_center is not None else None
+
+            def order(contract):
+                strike = Decimal(contract.key.strike)
+                return (abs(strike-center) if center is not None else 0, strike, contract.key.right)
+
+            ordered = sorted(exact, key=order)
             entries = tuple((contract, self._remember_contract(bound, exact[contract], contract)) for contract in ordered)
+            LOG.info("IB option expiry catalog symbol=%s expiry=%s queue_ms=%d native_ms=%d map_ms=%d native=%d matched=%d",
+                     request.underlying, request.expiry_from, round((dispatched-started)*1000),
+                     round((received-dispatched)*1000), round((perf_counter()-received)*1000), len(details), len(entries))
             observed = now_wire()
             offset, expires = 0, timestamp(observed) + timedelta(minutes=2)
         else:
@@ -324,8 +347,9 @@ class IBOptionReads:
 
     async def list_option_contracts(self, request):
         check(type(request) is OptionContractQuery, "Expected an exact option contract query")
-        if (not request.expirations_only and request.expiry_from == request.expiry_to
-                and request.strike_min is None and request.strike_max is None and request.strike_center is None):
+        exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
+        unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
+        if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
             return await self._option_read(request, lambda ib, bound: self._listed_expiry_page(ib, bound, request))
 
         async def read(ib, bound):
@@ -353,6 +377,13 @@ class IBOptionReads:
                 rights = (request.right,) if request.right else ("C", "P")
                 check(len(expiries) * len(strikes) * len(rights) <= 10000, "Narrow the IB contract query bounds")
                 candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
+                if (exact_expiry and request.strike_center is not None and request.strike_page is None
+                        and min(len(candidates),request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES):
+                    # The normal workbench page otherwise fans out one native
+                    # qualification per Call/Put in several semaphore waves.
+                    # Ask IB once for this exact SMART expiry and locally keep
+                    # only genuinely listed, validated contracts in the range.
+                    return await self._listed_expiry_page(ib, bound, request, parameters=(under_id, chain))
                 offset, unresolved = (request.strike_page or 0) * request.limit, False
             contracts, bindings = [], []
             unverified = 0
@@ -363,8 +394,11 @@ class IBOptionReads:
             ]
             # Exact matches avoid IB's broad-query throttling. Bound in-flight
             # contract requests across pages on this adapter's connection.
+            started = perf_counter()
             results = await asyncio.gather(*(self._catalog_details(
                 ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
+            LOG.debug("IB per-contract catalog symbol=%s expiry=%s candidates=%d elapsed_ms=%d",
+                      request.underlying, request.expiry_from, len(keys), round((perf_counter()-started)*1000))
             for key, details in zip(keys, results, strict=True):
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
                     unverified += 1
