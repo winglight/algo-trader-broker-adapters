@@ -183,12 +183,49 @@ async def fresh_account_capture(capture, ib, bound):
     return result
 
 
+async def account_display(adapter, request):
+    async def read(ib, bound):
+        account = bound.native_account_ref
+        timeout = adapter._qualification_timeout
+        async with adapter._option_account_read_lock:
+            sources = await asyncio.gather(account_values(ib, account, timeout=timeout),
+                positions(ib, account, timeout=timeout), open_orders(ib, account, timeout=timeout),
+                return_exceptions=True)
+            for source in sources:
+                if isinstance(source, BaseException):
+                    raise source
+        values, inventory, working = sources
+        money, power, not_ready = money_values(values)
+        option_types = {'OPT', 'FOP'}
+        option_positions = []
+        for row in inventory['positions']:
+            native = row['contract']
+            if native['secType'] in option_types:
+                option_positions.append(dict(provider_contract_id=str(native['conId']),
+                    symbol=native['symbol'], local_symbol=native['localSymbol'],
+                    signed_contracts=signed_decimal(row['quantity']), average_cost=signed_decimal(row['average_cost']),
+                    currency=native['currency'], broker_as_of=row['received_at']))
+        option_orders = []
+        for row in working['orders']:
+            native = row['contract']
+            if native['secType'] in option_types or native['secType'] == 'BAG':
+                order = row['order']
+                option_orders.append(dict(broker_order_id=str(order['permId'] or row['order_id']),
+                    broker_client_id=str(order['clientId']), symbol=native['symbol'], asset_type=native['secType']))
+        return dict(as_of=values['started_at'], received_at=now_wire(), currency='USD',
+            equity_cash=money('NetLiquidation', required=False), cash_available=money('TotalCashValue', required=False),
+            option_buying_power=money('AvailableFunds', required=False), positions=option_positions,
+            open_orders=option_orders, positions_complete=True, orders_complete=True,
+            raw_broker_buying_power={item.name:item.value for item in power},
+            quality_reasons=['IB_ACCOUNT_NOT_READY'] if not_ready else [])
+    return await adapter._option_read(request, read)
+
+
 async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None):
     async def capture(ib, bound):
         # Current trading uses TWS positions/orders/executions and the durable
         # callback ledger. Do not read or download Flex here, even if retained.
         # Historical import remains a separate explicit reporting operation.
-        fees, fee_reasons = (), ("IB_COMMISSION_RECONCILIATION_REQUIRED",)
         history_reasons = []
         async def retain(value):
             raw = raw_bytes(value)
@@ -319,8 +356,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
                                       native_connected_at=raw_value(getattr(adapter, '_option_connection', None)),
                                       open_order_asset_evidence_refs=order_asset_refs,
                                       cost_evidence_refs=cost_refs, completed_orders=completed, executions=fills,
-                                      lifecycle_refs=[], lifecycle_unresolved=[],
-                                      account_fee_refs=[item.raw_ref for item in fees], account_fee_unresolved=fee_reasons))
+                                      lifecycle_refs=[], lifecycle_unresolved=[]))
         return OptionAccountState(bound.scope, str(uuid4()), values["started_at"], now_wire(), "USD",
             read_money("NetLiquidation"), read_money("TotalCashValue"), read_money("AvailableFunds", required=False),
             raw_bp, "AVAILABLE_FUNDS" if any(item.name == "AvailableFunds" for item in raw_bp) else "UNKNOWN",
@@ -328,7 +364,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             # lifecycle flags still describe historical coverage, not whether
             # current Orders-owned fills and positions reconcile.
             checkpoint, tuple(exact), tuple(unresolved), tuple(refs), (), True, True, False, False,
-            tuple(sorted(set(reasons))), fees, False, fee_reasons, cash, stock_inventory,
+            tuple(sorted(set(reasons))), cash_executions=cash, stock_inventory=stock_inventory,
             advisory_quality_reasons=tuple(history_reasons +
                 (["IB_POSITION_COST_UNIT_UNVERIFIED"] if any(item.raw_cost_unit == "UNKNOWN" for item in exact) else [])) or None)
     async def read(ib,bound):

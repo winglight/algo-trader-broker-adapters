@@ -489,6 +489,10 @@ class IBOptionReads:
         from .options_account import permissions
         return await permissions(self, request)
 
+    async def option_account_display(self, request):
+        from .options_account import account_display
+        return await account_display(self, request)
+
     async def option_account_state(self, request, *, retain_lifecycle=None, resolve_contract=None, flex_state=None):
         from .options_account import account_state
         return await account_state(self, request, retain_evidence=retain_lifecycle,

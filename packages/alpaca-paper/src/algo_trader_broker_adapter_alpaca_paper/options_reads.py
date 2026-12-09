@@ -361,7 +361,6 @@ class AlpacaOptionReads:
 
     async def option_account_state(self, request, *, retain_lifecycle=None, lifecycle_state=None):
         activities, lifecycle_events, unresolved, cursor = None, [], [], None
-        fees, fee_reasons = (), ()
         cash_executions = None
         cash_advisories = set()
         if retain_lifecycle is not None:
@@ -376,8 +375,6 @@ class AlpacaOptionReads:
                 if cursor is None: break
                 check(cursor not in seen, "Lifecycle pagination did not advance")
                 seen.add(cursor)
-            from .options_fees import read
-            fees, fee_reasons = await read(self, request, retain_evidence=retain_lifecycle)
             from .options_cash_activities import read as read_cash
             cash_executions = await read_cash(self, request, retain_evidence=retain_lifecycle,
                 advisory_reasons=cash_advisories)
@@ -392,10 +389,10 @@ class AlpacaOptionReads:
                 quality_reasons=tuple(sorted(set(reasons) | cash_advisories)),
                 advisory_quality_reasons=(tuple(sorted(set(state.advisory_quality_reasons or ()) | cash_advisories))
                     if cash_advisories else state.advisory_quality_reasons),
-                fees=fees, fee_quality_reasons=fee_reasons, cash_executions=cash_executions)
+                cash_executions=cash_executions)
         return state
 
-    async def _option_account_snapshot(self, request, *, retain_evidence=None):
+    async def _option_current_account(self, request):
         await self._option_bound(request)
         async def captured(awaitable):
             result = await awaitable
@@ -408,6 +405,28 @@ class AlpacaOptionReads:
         for result in reads:
             if isinstance(result, BaseException):
                 raise result
+        return reads
+
+    async def option_account_display(self, request):
+        ((bound, account, _), account_at), (position_raw, positions_at), (order_raw, orders_at) = (
+            await self._option_current_account(request))
+        positions, orders = decode_native(position_raw), decode_native(order_raw)
+        option_positions = [dict(provider_contract_id=item['asset_id'], symbol=item['symbol'],
+            signed_contracts=signed_decimal(-Decimal(item['qty']).copy_abs() if item['side'] == 'short' else item['qty']),
+            average_cost=item.get('avg_entry_price'), currency=account['currency'], broker_as_of=positions_at)
+            for item in positions if item.get('asset_class') == 'us_option']
+        option_orders = [dict(broker_order_id=item['id'], symbol=item.get('symbol'), status=item.get('status'),
+            asset_type=item.get('asset_class') or 'mleg') for item in orders
+            if item.get('asset_class') == 'us_option' or item.get('order_class') == 'mleg']
+        self._option_still_bound(bound)
+        return dict(as_of=min(account_at, positions_at, orders_at), received_at=now_wire(), currency=account['currency'],
+            equity_cash=account.get('equity'), cash_available=account.get('cash'),
+            option_buying_power=account.get('options_buying_power'), positions=option_positions, open_orders=option_orders,
+            positions_complete=True, orders_complete=len(orders) < 500,
+            quality_reasons=['OPEN_ORDER_PAGE_INCOMPLETE'] if len(orders) >= 500 else [])
+
+    async def _option_account_snapshot(self, request, *, retain_evidence=None):
+        reads = await self._option_current_account(request)
         ((bound, account, account_raw), account_at), (position_raw, positions_at), (order_raw, orders_at) = reads
         check(account.get("currency") == "USD", "Option account currency must be explicit USD")
         positions, orders = decode_native(position_raw), decode_native(order_raw)
