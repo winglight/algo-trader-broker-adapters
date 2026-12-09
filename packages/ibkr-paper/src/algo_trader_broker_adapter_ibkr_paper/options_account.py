@@ -199,19 +199,26 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             return digest
 
         async with adapter._option_account_read_lock:
-            # Funds/positions have separate IDs; open orders has a shared end
-            # marker and is read only when no other download is in progress.
-            working = await open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-            try:
-                completed = await completed_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-            except (CompletedOrderHistoryUnavailable, asyncio.TimeoutError):
+            # The unnumbered open and completed orders streams have distinct
+            # end callbacks. Executions have their own request ID. Keep the
+            # connection lock until each download has ended or timed out.
+            working, completed, fills = await asyncio.gather(
+                open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
+                completed_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
+                executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
+                return_exceptions=True)
+            for source in (working, fills):
+                if isinstance(source, BaseException):
+                    raise source
+            if isinstance(completed, (CompletedOrderHistoryUnavailable, asyncio.TimeoutError)):
                 # Completed orders only enrich historical cash proofs. Current
                 # option positions, working orders and funds have independent
                 # native reads below. Missing history is never an empty page.
                 completed = None
                 history_reasons.append("IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE")
                 await retain(dict(source="IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE", observed_at=now_wire()))
-            fills = await executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
+            elif isinstance(completed, BaseException):
+                raise completed
             from .options_account_orders import option_working_orders
             option_orders, order_reasons, order_asset_refs = await option_working_orders(
                 adapter, ib, bound, working, retain=retain)
