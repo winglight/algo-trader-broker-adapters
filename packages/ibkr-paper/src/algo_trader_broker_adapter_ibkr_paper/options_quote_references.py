@@ -36,32 +36,80 @@ def closed_bindings(adapter, request, now):
 
 
 async def last_bbo(adapter, ib, contract, deadline, *, max_wait=None):
-    cached = adapter._option_reference_quotes.get(contract.conId)
+    loop = asyncio.get_running_loop()
     now = datetime.now(timezone.utc)
-    if (cached and asyncio.get_running_loop().time() - cached[0] < 300
+    connection = adapter._option_connection
+    # A verified closed read uses the broker's regular-session history. Key
+    # by native contract and exchange date, not by request/visible page.
+    key = (connection, now.astimezone(ZoneInfo('America/New_York')).date(), contract.conId)
+    cached = adapter._option_reference_quotes.get(key)
+    if (cached and loop.time() - cached[0] < 300
             and timedelta(0) <= now - cached[1][4] <= timedelta(days=7)):
-        adapter._option_reference_quotes.move_to_end(contract.conId)
+        adapter._option_reference_quotes.move_to_end(key)
         return cached[1]
+    remaining = deadline - loop.time()
+    if max_wait is not None:
+        remaining = min(remaining, max_wait)
+    if remaining <= 0:
+        return None
+
+    flights = adapter._option_reference_reads
+    flight = flights.get(key)
+    if flight is None:
+        flight = SimpleNamespace(waiters=0, dispatched=False)
+        flight.task = asyncio.create_task(_regular_bbo(adapter, ib, contract, key, flight, deadline))
+        flights[key] = flight
+
+        def finished(task):
+            if flights.get(key) is flight:
+                flights.pop(key, None)
+            if not task.cancelled():
+                task.exception()  # An abandoned display caller may have timed out.
+
+        flight.task.add_done_callback(finished)
+    flight.waiters += 1
+    try:
+        # Give fast UI callers their own timeout without discarding a native
+        # request already on the wire. Its eventual result can fill the next
+        # pass without sending an identical historical request to IB.
+        return await asyncio.wait_for(asyncio.shield(flight.task), remaining)
+    except TimeoutError:
+        return None
+    finally:
+        flight.waiters -= 1
+        if not flight.waiters and not flight.dispatched and not flight.task.done():
+            if flights.get(key) is flight:
+                flights.pop(key)
+            flight.task.cancel()
+
+
+async def _regular_bbo(adapter, ib, contract, key, flight, deadline):
+    loop = asyncio.get_running_loop()
+    queued = loop.time()
     async with adapter._option_reference_slots:
-        remaining = deadline - asyncio.get_running_loop().time()
-        if max_wait is not None:
-            remaining = min(remaining, max_wait)
-        if remaining <= 0:
+        started = loop.time()
+        remaining = min(deadline - started, 6.0)
+        if remaining <= 0 or adapter._option_connection != key[0]:
             return None
+        now = datetime.now(timezone.utc)
         req_id = ib.client.getReqId()
         future = start_request(ib.wrapper, req_id, contract)
         errors = []
+        outcome = 'EMPTY'
         def error(received_id, code, message, *args):
             if received_id == req_id:
                 errors.append(code)
         ib.errorEvent += error
         try:
-            # A backwards native tick request gives actual paired prices and
-            # their source time. OHLC/last trade values are not bid/ask.
+            # Historical ticks cannot span sessions. An all-hours query can
+            # finish entirely in the overnight session, even when yesterday's
+            # regular book exists. Ask for RTH directly; never relabel a tick.
+            flight.dispatched = True
             ib.client.reqHistoricalTicks(req_id, contract, '', now.strftime('%Y%m%d-%H:%M:%S'),
-                LAST_BBO_TICK_LIMIT, 'BID_ASK', False, False, [])
+                LAST_BBO_TICK_LIMIT, 'BID_ASK', True, False, [])
             rows = await asyncio.wait_for(asyncio.shield(future), remaining)
             if errors:
+                outcome = 'BROKER_ERROR'
                 log.warning('Closed-session option BID_ASK unavailable; native codes=%s', errors)
                 return None
             valid = []
@@ -73,17 +121,23 @@ async def last_bbo(adapter, ib, contract, deadline, *, max_wait=None):
                         and None not in (bid, ask, bs, az) and 0 <= Decimal(bid) <= Decimal(ask) and Decimal(ask) > 0):
                     valid.append((bid, ask, bs, az, at))
             latest = max(valid, key=lambda value: value[4]) if valid else None
-            if latest:
-                adapter._option_reference_quotes[contract.conId] = (asyncio.get_running_loop().time(), latest)
+            if latest and adapter._option_connection == key[0]:
+                outcome = 'FILLED'
+                adapter._option_reference_quotes[key] = (loop.time(), latest)
                 while len(adapter._option_reference_quotes) > 20000:
                     adapter._option_reference_quotes.popitem(last=False)
-            return latest
+                return latest
+            return None
         except (TimeoutError, BrokerContractError):
+            outcome = 'UNAVAILABLE'
             return None
         finally:
             ib.errorEvent -= error
             if request_future(ib.wrapper, req_id) is future:
                 finish_request(ib.wrapper, req_id)
+            log.debug('IB option regular reference symbol=%s expiry=%s queue_ms=%d provider_ms=%d result=%s',
+                      contract.symbol, contract.lastTradeDateOrContractMonth, round((started-queued)*1000),
+                      round((loop.time()-started)*1000), outcome)
 
 
 def start_reference_reads(adapter, ib, request, contracts, closed, deadline, *, max_wait=None):
