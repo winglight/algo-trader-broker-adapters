@@ -16,6 +16,7 @@ import logging
 import re
 from time import perf_counter
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError
 from algo_trader_broker_sdk.options import (
@@ -33,6 +34,7 @@ STANDARD_CHECKED_AT = "2026-10-08"
 FEED = "IBKR_LIVE"
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
+NATIVE_EXPIRY_LISTING_TTL = 90
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
 # Penny prices: https://listingcenter.nasdaq.com/RuleBook/Nasdaq/rules/nasdaq-options-3
@@ -121,7 +123,10 @@ class IBOptionReads:
         self._option_catalog_reads = asyncio.Semaphore(8)
         self._option_bulk_catalog_reads = asyncio.Semaphore(6)
         self._option_parameters = OrderedDict()
-        self._option_parameters_lock = asyncio.Lock()
+        self._option_parameter_keys = WeakValueDictionary()
+        self._option_parameter_reads = asyncio.Semaphore(2)
+        self._option_expiry_listings = OrderedDict()
+        self._option_expiry_listing_keys = WeakValueDictionary()
         self._option_flex_pages = OrderedDict()
         self._option_history_pages = OrderedDict()
         self._option_history_lock = asyncio.Lock()
@@ -159,6 +164,7 @@ class IBOptionReads:
             self._option_catalog.clear()
             self._option_pages.clear()
             self._option_expiry_pages.clear()
+            self._option_expiry_listings.clear()
             self._option_parameters.clear()
             self._option_flex_pages.clear()
             self._option_history_pages.clear()
@@ -229,15 +235,35 @@ class IBOptionReads:
             return await self._details(ib, key)
 
     async def _option_chain_parameters(self, ib, symbol):
-        cache_key = (self._option_connection, symbol)
+        connection, account = self._option_connection, self._option_account_binding
+        cache_key = (connection, symbol)
         loop = asyncio.get_running_loop()
-        async with self._option_parameters_lock:
-            cached = self._option_parameters.get(cache_key)
-            if cached is not None and loop.time() - cached[0] < 60:
-                return cached[1:]
-            under_id = await self._underlying(ib, symbol)
-            chains = await asyncio.wait_for(ib.reqSecDefOptParamsAsync(symbol, "", "STK", under_id),
-                                           self._qualification_timeout)
+
+        def cached():
+            value = self._option_parameters.get(cache_key)
+            if value is not None and loop.time() - value[0] < 60:
+                self._option_parameters.move_to_end(cache_key)
+                return value[1:]
+            return None
+
+        value = cached()
+        if value is not None:
+            return value
+        # An upstream read for one symbol must not hold another symbol's
+        # cached directory or head-of-line block all other cold directories.
+        guard = self._option_parameter_keys.setdefault(cache_key, asyncio.Lock())
+        async with guard:
+            check(self._option_connection == connection and self._option_account_binding == account,
+                  "Verified option context changed before parameter discovery")
+            value = cached()
+            if value is not None:
+                return value
+            async with self._option_parameter_reads:
+                under_id = await self._underlying(ib, symbol)
+                chains = await asyncio.wait_for(ib.reqSecDefOptParamsAsync(symbol, "", "STK", under_id),
+                                               self._qualification_timeout)
+            check(self._option_connection == connection and self._option_account_binding == account,
+                  "Verified option context changed during parameter discovery")
             chains = [chain for chain in chains if chain.exchange == "SMART" and str(chain.underlyingConId) == str(under_id)
                       and chain.tradingClass == symbol and str(chain.multiplier) == "100"]
             check(len(chains) == 1, "Standard SMART option parameters must be unique")
@@ -248,7 +274,7 @@ class IBOptionReads:
                 self._option_parameters.popitem(last=False)
             return under_id, chain
 
-    def _remember_contract(self, bound, detail, contract):
+    def _remember_contract(self, bound, detail, contract, *, qualified_at=None):
         c = detail.contract
         metadata = dict(rule=STANDARD_RULE, source_url=STANDARD_SOURCE, checked_at=STANDARD_CHECKED_AT,
                         conId=c.conId, localSymbol=c.localSymbol, key=asdict(contract.key),
@@ -260,39 +286,82 @@ class IBOptionReads:
                 source_url="https://www.theocc.com/clearance-and-settlement/clearing/equity-options-product-specifications",
                 checked_at="2026-11-04")
         version = sha256(json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if qualified_at:
+            previous = self._option_catalog.get(str(c.conId))
+            if previous is not None:
+                existing, known, _ = previous
+                if ((existing.account_scope, existing.environment) == (bound.scope.account, bound.scope.environment)
+                        and known == contract and timestamp(existing.qualified_at) >= timestamp(qualified_at)):
+                    return existing
         binding = BrokerOptionBinding(self.adapter_id, VERSION, bound.scope.environment, bound.scope.account,
-            contract.canonical_id, str(c.conId), c.localSymbol, "SMART", now_wire(), version)
+            contract.canonical_id, str(c.conId), c.localSymbol, "SMART", qualified_at or now_wire(), version)
         self._option_catalog[str(c.conId)] = (binding, contract, detail)
         self._option_catalog.move_to_end(str(c.conId))
         while len(self._option_catalog) > 20000:
             self._option_catalog.popitem(last=False)
         return binding
 
-    async def _listed_expiry_page(self, ib, bound, request, *, parameters=None):
+    async def _option_expiry_listing(self, ib, bound, underlying, native_expiry):
+        """Reuse native metadata across strike windows, not across expiries or sessions."""
         from ib_async import Option
         from ib_async.wrapper import RequestError
 
+        connection, account = self._option_connection, self._option_account_binding
+        key = (connection, bound.scope, underlying, native_expiry)
+        loop = asyncio.get_running_loop()
+
+        def cached():
+            value = self._option_expiry_listings.get(key)
+            if value is not None and loop.time()-value[0] < NATIVE_EXPIRY_LISTING_TTL:
+                self._option_expiry_listings.move_to_end(key)
+                return value[1], value[2], 0, 0, True
+            return None
+
+        value = cached()
+        if value is not None:
+            return value
+        guard = self._option_expiry_listing_keys.setdefault(key, asyncio.Lock())
+        async with guard:
+            check(self._option_connection == connection and self._option_account_binding == account,
+                  "Verified option context changed before expiry discovery")
+            value = cached()
+            if value is not None:
+                return value
+            instrument = Option(underlying, native_expiry, right='',
+                                exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
+            started = perf_counter()
+            try:
+                async with self._option_catalog_reads:
+                    dispatched = perf_counter()
+                    details = tuple(await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout))
+                    received = perf_counter()
+            except RequestError as error:
+                if error.code != 200 or 'no security definition' not in error.message.lower():
+                    raise
+                return (), now_wire(), 0, 0, False
+            check(self._option_connection == connection and self._option_account_binding == account,
+                  "Verified option context changed during expiry discovery")
+            check(len(details) <= 10000, 'Narrow the IB contract query bounds')
+            observed = now_wire()
+            if 0 < len(details) <= 4096:
+                self._option_expiry_listings[key] = (loop.time(), details, observed)
+                self._option_expiry_listings.move_to_end(key)
+                while len(self._option_expiry_listings) > 12:
+                    self._option_expiry_listings.popitem(last=False)
+            return details, observed, round((dispatched-started)*1000), round((received-dispatched)*1000), False
+
+    async def _listed_expiry_page(self, ib, bound, request, *, parameters=None):
         query = replace(request, cursor=None)
         if request.cursor is None:
             under_id, chain = parameters if parameters is not None else await self._option_chain_parameters(ib, request.underlying)
             native_expiry = request.expiry_from.replace('-', '')
             if native_expiry not in chain.expirations:
                 return ContractPage((), None, True, now_wire())
-            # IB's parameter response pools strikes across expiries. An exact
-            # expiry contract-details query returns the actual listed pairs.
-            instrument = Option(request.underlying, native_expiry, right=request.right or '',
-                                exchange='SMART', multiplier='100', currency='USD', tradingClass=request.underlying)
-            started = perf_counter()
-            try:
-                async with self._option_catalog_reads:
-                    dispatched = perf_counter()
-                    details = await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout)
-                    received = perf_counter()
-            except RequestError as error:
-                if error.code != 200 or 'no security definition' not in error.message.lower():
-                    raise
-                return ContractPage((), None, True, now_wire())
-            check(len(details) <= 10000, 'Narrow the IB contract query bounds')
+            # IB option parameters pool strikes across expiries. Only this
+            # native exact-expiry listing proves actual Call/Put identities.
+            details, observed, queue_ms, native_ms, reused = await self._option_expiry_listing(
+                ib, bound, request.underlying, native_expiry)
+            mapped = perf_counter()
             exact = {}
             matches_expiry = False
             low = Decimal(request.strike_min) if request.strike_min is not None else None
@@ -302,9 +371,11 @@ class IBOptionReads:
                     contract = contract_from_details(detail, request.underlying, under_id)
                 except BrokerContractError:
                     continue  # Adjusted contracts and non-SMART routes are outside this universe.
-                if contract.key.expiry != request.expiry_from or request.right and contract.key.right != request.right:
+                if contract.key.expiry != request.expiry_from:
                     continue
                 matches_expiry = True
+                if request.right and contract.key.right != request.right:
+                    continue
                 strike = Decimal(contract.key.strike)
                 if (low is not None and strike < low) or (high is not None and strike > high):
                     continue
@@ -320,12 +391,12 @@ class IBOptionReads:
                 return (abs(strike-center) if center is not None else 0, strike, contract.key.right)
 
             ordered = sorted(exact, key=order)
-            entries = tuple((contract, self._remember_contract(bound, exact[contract], contract)) for contract in ordered)
-            LOG.info("IB option expiry catalog symbol=%s expiry=%s queue_ms=%d native_ms=%d map_ms=%d native=%d matched=%d",
-                     request.underlying, request.expiry_from, round((dispatched-started)*1000),
-                     round((received-dispatched)*1000), round((perf_counter()-received)*1000), len(details), len(entries))
-            observed = now_wire()
-            offset, expires = 0, timestamp(observed) + timedelta(minutes=2)
+            entries = tuple((contract, self._remember_contract(bound, exact[contract], contract, qualified_at=observed))
+                            for contract in ordered)
+            LOG.info("IB option expiry catalog symbol=%s expiry=%s queue_ms=%d native_ms=%d map_ms=%d native=%d matched=%d cache_hit=%s",
+                     request.underlying, request.expiry_from, queue_ms, native_ms,
+                     round((perf_counter()-mapped)*1000), len(details), len(entries), reused)
+            offset, expires = 0, timestamp(now_wire()) + timedelta(minutes=2)
         else:
             page = self._option_expiry_pages.get(request.cursor)
             check(page is not None and page[0] == query and timestamp(now_wire()) < page[4],
