@@ -137,6 +137,7 @@ class IBOptionReads:
         self._option_bar_registry = {}
         self._option_bar_owner_tokens = set()
         self._option_reference_quotes = OrderedDict()
+        self._option_reference_reads = {}
         self._option_reference_slots = asyncio.Semaphore(8)
         self._option_frozen_read = asyncio.Lock()
         self._option_research_snapshots = asyncio.Condition()
@@ -169,6 +170,9 @@ class IBOptionReads:
             self._option_flex_pages.clear()
             self._option_history_pages.clear()
             self._option_live_observed = None
+            for flight in self._option_reference_reads.values():
+                flight.task.cancel()
+            self._option_reference_reads.clear()
             self._option_reference_quotes.clear()
         self._option_account_binding = verified
         self._option_connection = state["connected_since"]
