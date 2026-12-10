@@ -178,7 +178,7 @@ def centered_query(symbol='SPY', **changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('symbol, ambiguous', [('SPY', False), ('QQQ', True)])
+@pytest.mark.parametrize('symbol, ambiguous', [('SPY', False), ('QQQ', True), ('GLD', False)])
 async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(monkeypatch, symbol, ambiguous):
     from ib_async import ContractDetails
 
@@ -188,8 +188,8 @@ async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(mon
     async def connection(_, operation):
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
-    async def directory(_, root, *, max_age):
-        assert max_age == 300
+    async def directory(_, root, *, max_age=60):
+        assert max_age == (300 if root in {'SPY', 'QQQ'} else 60)
         return 100, SimpleNamespace(expirations={'20991218'}, strikes={400, *range(490, 510), 550})
 
     async def listing(*args):
@@ -280,7 +280,7 @@ async def test_narrow_queries_do_not_start_a_speculative_listing(monkeypatch, ch
     async def listing(*args):
         calls.append(args)
 
-    async def details(*args):
+    async def details(*args, **kwargs):
         return []
 
     monkeypatch.setattr(adapter, '_option_read', connection)

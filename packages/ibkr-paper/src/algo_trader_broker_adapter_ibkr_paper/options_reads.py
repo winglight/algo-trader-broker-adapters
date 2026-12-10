@@ -37,7 +37,7 @@ FEED = "IBKR_LIVE"
 OPTION_EXPIRY_ZONE = ZoneInfo("America/New_York")
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
-WORKBENCH_EXACT_CANDIDATES = 80
+BOUNDED_EXACT_CANDIDATES = 80
 WORKBENCH_SPECULATIVE_STRIKES = 16
 OPTION_PARAMETERS_TTL = 60
 WORKBENCH_PARAMETERS_TTL = 300
@@ -266,7 +266,7 @@ class IBOptionReads:
         async with self._option_contract_detail_slots:
             return await self._details(ib, key, both_rights=True)
 
-    async def _workbench_details(self, ib, keys, prefetched):
+    async def _paired_strike_details(self, ib, keys, prefetched):
         # A fixed strike and expiry can return both rights in one request.
         # Every candidate still passes the same exact per-right validation.
         strikes = {(key.expiry, key.strike): key for key in keys}
@@ -492,9 +492,9 @@ class IBOptionReads:
         exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
         unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
         centered = exact_expiry and request.strike_center is not None and request.strike_page is None
-        workbench_window = (centered and request.underlying in {'SPY', 'QQQ'} and request.limit == 40
-                            and request.right is None and request.strike_min is not None
-                            and request.strike_max is not None)
+        bounded_window = (centered and request.limit == 40 and request.right is None
+                          and request.strike_min is not None and request.strike_max is not None)
+        workbench_window = bounded_window and request.underlying in {'SPY', 'QQQ'}
 
         async def read_catalog(ib, bound, prefetched):
             if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
@@ -553,7 +553,7 @@ class IBOptionReads:
                     check(len(expiries) * len(strikes) * len(rights) <= 10000, "Narrow the IB contract query bounds")
                     candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
                     if (centered and min(len(candidates), request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES
-                            and not (workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES)):
+                            and not (bounded_window and len(candidates) <= BOUNDED_EXACT_CANDIDATES)):
                         rows = await self._option_expiry_listing(ib, bound, request.underlying, native_expiry)
                         return self._listed_expiry_page(bound, request, under_id=under_id, listing=rows)
                 finally:
@@ -573,15 +573,15 @@ class IBOptionReads:
             # Exact matches avoid IB's broad-query throttling. Bound in-flight
             # contract requests across pages on this adapter's connection.
             started = perf_counter()
-            fast_window = workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES
-            if fast_window:
-                results = await self._workbench_details(ib, keys, prefetched)
+            paired_window = bounded_window and len(candidates) <= BOUNDED_EXACT_CANDIDATES
+            if paired_window:
+                results = await self._paired_strike_details(ib, keys, prefetched)
             else:
                 results = await asyncio.gather(*(self._catalog_details(
                     ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
-            log = LOG.info if fast_window else LOG.debug
+            log = LOG.info if paired_window else LOG.debug
             log("IB bounded option catalog symbol=%s expiry=%s candidates=%d paired=%s prefetched=%d elapsed_ms=%d",
-                      request.underlying, request.expiry_from, len(keys), fast_window, len(prefetched),
+                      request.underlying, request.expiry_from, len(keys), paired_window, len(prefetched),
                       round((perf_counter()-started)*1000))
             for key, details in zip(keys, results, strict=True):
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
