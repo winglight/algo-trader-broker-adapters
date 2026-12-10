@@ -188,7 +188,8 @@ async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(mon
     async def connection(_, operation):
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
-    async def directory(_, root):
+    async def directory(_, root, *, max_age):
+        assert max_age == 300
         return 100, SimpleNamespace(expirations={'20991218'}, strikes={400, *range(490, 510), 550})
 
     async def listing(*args):
@@ -234,7 +235,8 @@ async def test_cold_workbench_overlaps_bounded_strike_hints_with_native_paramete
     async def connection(_, operation):
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
-    async def parameters(_, symbol):
+    async def parameters(_, symbol, *, max_age):
+        assert max_age == 300
         await hints_started.wait()
         assert sorted(calls) == ['499', '500', '501']
         return 100, SimpleNamespace(expirations={'20991218'}, strikes={500, 500.5})
@@ -297,7 +299,7 @@ async def test_large_or_unbounded_listing_timeout_never_reports_a_partial_page(m
     async def connection(_, operation):
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
-    async def directory(_, symbol):
+    async def directory(_, symbol, **_kwargs):
         return 100, SimpleNamespace(expirations={'20991218'}, strikes=set(range(400, 601)))
 
     async def listing(*args):

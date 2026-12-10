@@ -39,6 +39,8 @@ LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
 WORKBENCH_EXACT_CANDIDATES = 80
 WORKBENCH_SPECULATIVE_STRIKES = 16
+OPTION_PARAMETERS_TTL = 60
+WORKBENCH_PARAMETERS_TTL = 300
 NATIVE_EXPIRY_LISTING_TTL = 90
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
@@ -285,7 +287,7 @@ class IBOptionReads:
         if known is not None:
             clock, _, chain = known
             # A fresh parameter cache makes speculation unnecessary.
-            if asyncio.get_running_loop().time() - clock < 60 or native_expiry not in chain.expirations:
+            if asyncio.get_running_loop().time() - clock < WORKBENCH_PARAMETERS_TTL or native_expiry not in chain.expirations:
                 return ()
             return tuple(sorted(Decimal(str(strike)) for strike in chain.strikes
                 if low <= Decimal(str(strike)) <= high))[:WORKBENCH_SPECULATIVE_STRIKES]
@@ -294,14 +296,14 @@ class IBOptionReads:
         # candidates and includes additional strikes absent from these hints.
         return range(ceil(low), floor(high) + 1)
 
-    async def _option_chain_parameters(self, ib, symbol):
+    async def _option_chain_parameters(self, ib, symbol, *, max_age=OPTION_PARAMETERS_TTL):
         connection, account = self._option_connection, self._option_account_binding
         cache_key = (connection, symbol)
         loop = asyncio.get_running_loop()
 
         def cached():
             value = self._option_parameters.get(cache_key)
-            if value is not None and loop.time() - value[0] < 60:
+            if value is not None and loop.time() - value[0] < max_age:
                 self._option_parameters.move_to_end(cache_key)
                 return value[1:]
             return None
@@ -518,7 +520,15 @@ class IBOptionReads:
                             native_decimal(strike), "USD", 100, "AMERICAN", "PHYSICAL", "STANDARD_100_SHARES")
                         prefetched[(key.expiry,key.strike)] = asyncio.create_task(self._workbench_strike_details(ib, key))
                 try:
-                    under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+                    if workbench_window:
+                        under_id, chain = await self._option_chain_parameters(ib, request.underlying,
+                            max_age=WORKBENCH_PARAMETERS_TTL)
+                        # Discover newly listed expiries on the ordinary
+                        # clock. All matched strikes still qualify natively.
+                        if native_expiry not in chain.expirations:
+                            under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+                    else:
+                        under_id, chain = await self._option_chain_parameters(ib, request.underlying)
                     first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
                     expiries = sorted(expiry for expiry in chain.expirations if re.fullmatch(r"\d{8}", expiry)
                                       and first_date <= expiry <= request.expiry_to.replace("-", ""))
