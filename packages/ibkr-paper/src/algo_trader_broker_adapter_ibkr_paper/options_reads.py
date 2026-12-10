@@ -17,6 +17,7 @@ import re
 from time import perf_counter
 from uuid import uuid4
 from weakref import WeakValueDictionary
+from zoneinfo import ZoneInfo
 
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError
 from algo_trader_broker_sdk.options import (
@@ -32,6 +33,7 @@ STANDARD_RULE = "ib-spy-qqq-standard-occ-v1"
 STANDARD_SOURCE = "https://www.cboe.com/exchange-traded-stock/etp-options-spec"
 STANDARD_CHECKED_AT = "2026-10-08"
 FEED = "IBKR_LIVE"
+OPTION_EXPIRY_ZONE = ZoneInfo("America/New_York")
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
 NATIVE_EXPIRY_LISTING_TTL = 90
@@ -50,6 +52,11 @@ NATIVE_SHAPES = {
 
 def now_wire():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def option_session_date(now):
+    # Keep 0DTE valid on its exchange date, including when UTC has rolled over.
+    return now.astimezone(OPTION_EXPIRY_ZONE).date().isoformat()
 
 
 def native_decimal(value):
@@ -229,6 +236,8 @@ class IBOptionReads:
         return c.conId
 
     async def _details(self, ib, key):
+        if key.expiry < option_session_date(datetime.now(timezone.utc)):
+            return ()
         return await asyncio.wait_for(ib.reqContractDetailsAsync(native_contract(key)), self._qualification_timeout)
 
     async def _catalog_details(self, ib, key, *, foreground=False):
@@ -310,6 +319,8 @@ class IBOptionReads:
         from ib_async import Option
         from ib_async.wrapper import RequestError
 
+        if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
+            return (), now_wire(), 0, 0, False
         connection, account = self._option_connection, self._option_account_binding
         key = (connection, bound.scope, underlying, native_expiry)
         loop = asyncio.get_running_loop()
@@ -336,6 +347,8 @@ class IBOptionReads:
             started = perf_counter()
             try:
                 async with self._option_catalog_reads:
+                    if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
+                        return (), now_wire(), 0, 0, False
                     dispatched = perf_counter()
                     details = tuple(await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout))
                     received = perf_counter()
@@ -424,10 +437,12 @@ class IBOptionReads:
         check(type(request) is OptionContractQuery, "Expected an exact option contract query")
         exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
         unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
-        if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
-            return await self._option_read(request, lambda ib, bound: self._listed_expiry_page(ib, bound, request))
 
         async def read(ib, bound):
+            if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
+                return ContractPage((), None, True, now_wire())
+            if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
+                return await self._listed_expiry_page(ib, bound, request)
             query = asdict(request)
             query.pop("cursor")
             observed = now_wire()
@@ -437,8 +452,9 @@ class IBOptionReads:
                 _, under_id, candidates, offset, _, unresolved = page
             else:
                 under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+                first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
                 expiries = sorted(expiry for expiry in chain.expirations if re.fullmatch(r"\d{8}", expiry)
-                                  and request.expiry_from.replace("-", "") <= expiry <= request.expiry_to.replace("-", ""))
+                                  and first_date <= expiry <= request.expiry_to.replace("-", ""))
                 if request.expirations_only:
                     listed = tuple(f"{value[:4]}-{value[4:6]}-{value[6:]}" for value in expiries)
                     return ContractPage((), None, True, now_wire(), listed_expirations=listed)
@@ -521,6 +537,7 @@ class IBOptionReads:
 
         async def read(ib, bound):
             now = datetime.now(timezone.utc)
+            trade_date = option_session_date(now)
             resolved, pending = {}, []
             requested = {contract.canonical_id for contract in request.contracts}
             cached = {}
@@ -533,7 +550,9 @@ class IBOptionReads:
                 cid, key = expected.canonical_id, expected.key
                 check(cid == option_contract_id(key), "Contract economics differ from canonical identity")
                 found = cached.get(cid)
-                if found is not None and found[1].key == key:
+                if key.expiry < trade_date:
+                    resolved[cid] = QualificationResult(cid, "NOT_FOUND", None, None, ("CONTRACT_EXPIRED",))
+                elif found is not None and found[1].key == key:
                     resolved[cid] = QualificationResult(cid, 'EXACT', *found, ())
                 elif standard_key(key):
                     pending.append(expected)
@@ -674,6 +693,9 @@ class IBOptionReads:
             current = self._option_catalog.get(binding.broker_contract_id)
             check(current is not None and replace(current[0], qualified_at=binding.qualified_at) == binding,
                   "IB read requires the current exact native qualification")
+            if fresh:
+                check(current[1].key.expiry >= option_session_date(datetime.now(timezone.utc)),
+                      "IB live quotes cannot use an expired option contract")
             # Re-reading account positions may refresh qualified_at for the
             # same economics. Quote freshness belongs to native ticks, not to
             # the timestamp of an unchanged contract qualification.
