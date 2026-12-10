@@ -8,7 +8,7 @@ excluded. A read is not account permission, calendar or trading certification.
 import asyncio
 from collections import OrderedDict, deque
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
@@ -435,12 +435,17 @@ class IBOptionReads:
 
     async def list_option_contracts(self, request):
         check(type(request) is OptionContractQuery, "Expected an exact option contract query")
+        # The SDK also accepts compact ISO dates. Canonicalize both bounds
+        # before catalog membership, cache identity and local expiry checks.
+        request = replace(request, expiry_from=date.fromisoformat(request.expiry_from).isoformat(),
+                          expiry_to=date.fromisoformat(request.expiry_to).isoformat())
         exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
         unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
 
         async def read(ib, bound):
             if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
-                return ContractPage((), None, True, now_wire())
+                return ContractPage((), None, True, now_wire(),
+                                    listed_expirations=() if request.expirations_only else None)
             if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
                 return await self._listed_expiry_page(ib, bound, request)
             query = asdict(request)
