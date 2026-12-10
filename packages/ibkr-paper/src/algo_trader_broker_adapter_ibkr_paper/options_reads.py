@@ -241,20 +241,38 @@ class IBOptionReads:
               "Underlying qualification changed economics")
         return c.conId
 
-    async def _details(self, ib, key):
+    async def _details(self, ib, key, *, both_rights=False):
         if key.expiry < option_session_date(datetime.now(timezone.utc)):
             return ()
-        return await asyncio.wait_for(ib.reqContractDetailsAsync(native_contract(key)), self._qualification_timeout)
+        contract = native_contract(key)
+        if both_rights:
+            contract.right = ''
+        return await asyncio.wait_for(ib.reqContractDetailsAsync(contract), self._qualification_timeout)
 
-    async def _catalog_details(self, ib, key, *, foreground=False, workbench=False):
-        if workbench:
-            async with self._option_contract_detail_slots:
-                return await self._details(ib, key)
+    async def _catalog_details(self, ib, key, *, foreground=False):
         if foreground:
             async with self._option_catalog_reads, self._option_contract_detail_slots:
                 return await self._details(ib, key)
         async with self._option_bulk_catalog_reads, self._option_catalog_reads, self._option_contract_detail_slots:
             return await self._details(ib, key)
+
+    async def _workbench_details(self, ib, keys):
+        # A fixed strike and expiry can return both rights in one request.
+        # Every candidate still passes the same exact per-right validation.
+        strikes = {(key.expiry, key.strike): key for key in keys}
+
+        async def read(key):
+            async with self._option_contract_detail_slots:
+                return await self._details(ib, key, both_rights=True)
+
+        responses = await asyncio.gather(*(read(key) for key in strikes.values()), return_exceptions=True)
+        by_strike = dict(zip(strikes, responses, strict=True))
+        results = []
+        for key in keys:
+            details = by_strike[(key.expiry, key.strike)]
+            results.append(details if isinstance(details, BaseException) else
+                           [detail for detail in details if detail.contract.right == key.right])
+        return results
 
     async def _option_chain_parameters(self, ib, symbol):
         connection, account = self._option_connection, self._option_account_binding
@@ -280,10 +298,16 @@ class IBOptionReads:
             value = cached()
             if value is not None:
                 return value
+            started = perf_counter()
             async with self._option_parameter_reads:
+                dispatched = perf_counter()
                 under_id = await self._underlying(ib, symbol)
+                qualified = perf_counter()
                 chains = await asyncio.wait_for(ib.reqSecDefOptParamsAsync(symbol, "", "STK", under_id),
                                                self._qualification_timeout)
+            LOG.info("IB option parameters symbol=%s queue_ms=%d underlying_ms=%d parameters_ms=%d",
+                     symbol, round((dispatched-started)*1000), round((qualified-dispatched)*1000),
+                     round((perf_counter()-qualified)*1000))
             check(self._option_connection == connection and self._option_account_binding == account,
                   "Verified option context changed during parameter discovery")
             chains = [chain for chain in chains if chain.exchange == "SMART" and str(chain.underlyingConId) == str(under_id)
@@ -513,12 +537,14 @@ class IBOptionReads:
             # contract requests across pages on this adapter's connection.
             started = perf_counter()
             fast_window = workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES
-            results = await asyncio.gather(*(self._catalog_details(
-                ib, key, foreground=request.strike_center is not None, **({"workbench": True} if fast_window else {}))
-                for key in keys), return_exceptions=True)
+            if fast_window:
+                results = await self._workbench_details(ib, keys)
+            else:
+                results = await asyncio.gather(*(self._catalog_details(
+                    ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
             log = LOG.info if fast_window else LOG.debug
-            log("IB per-contract catalog symbol=%s expiry=%s candidates=%d elapsed_ms=%d",
-                      request.underlying, request.expiry_from, len(keys), round((perf_counter()-started)*1000))
+            log("IB bounded option catalog symbol=%s expiry=%s candidates=%d paired=%s elapsed_ms=%d",
+                      request.underlying, request.expiry_from, len(keys), fast_window, round((perf_counter()-started)*1000))
             for key, details in zip(keys, results, strict=True):
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
                     unverified += 1

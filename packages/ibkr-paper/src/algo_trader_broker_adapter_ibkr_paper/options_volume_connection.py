@@ -6,6 +6,9 @@ from algo_trader_broker_sdk import BrokerConnectionError
 from algo_trader_broker_sdk.options import check
 
 
+SEND_INTERVAL = 0.08
+
+
 class OptionVolumeConnection:
     def __init__(self):
         self._lock = asyncio.Lock()
@@ -13,9 +16,11 @@ class OptionVolumeConnection:
         self._generation = 0
         self._idle = None
         self._users = 0
+        self._next_send = 0.0
 
     def close(self):
         self._generation += 1
+        self._next_send = 0.0
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
@@ -26,6 +31,7 @@ class OptionVolumeConnection:
     async def run(self, active, account, read):
         from ib_async import IB, StartupFetch
 
+        loop = asyncio.get_running_loop()
         generation = self._generation
         async with self._lock:
             if generation != self._generation:
@@ -47,7 +53,14 @@ class OptionVolumeConnection:
                     raise
                 self._connection = ib
             self._users += 1
+            send_at = max(loop.time(), self._next_send)
+            self._next_send = send_at + SEND_INTERVAL
         try:
+            delay = send_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._connection is not ib or generation != self._generation:
+                raise BrokerConnectionError('Option volume context changed before dispatch')
             return await read(ib)
         finally:
             self._users -= 1

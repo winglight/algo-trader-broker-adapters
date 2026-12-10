@@ -96,6 +96,25 @@ async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(mon
 
 
 @pytest.mark.asyncio
+async def test_completed_session_volume_timeout_cancels_the_native_bar_request(monkeypatch):
+    from algo_trader_broker_sdk import BrokerConnectionError
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+
+    ib, adapter = IB(), IBKRPaperAdapter({})
+    sent, cancelled = [], []
+    monkeypatch.setattr(options_history, 'SESSION_VOLUME_TIMEOUT', .01)
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 42)
+    monkeypatch.setattr(ib.client, 'reqHistoricalData', lambda req_id, *args: sent.append(req_id))
+    monkeypatch.setattr(ib.client, 'cancelHistoricalData', cancelled.append)
+    request = history(1)
+    with pytest.raises(BrokerConnectionError) as stopped:
+        await options_history.native_page(adapter, ib, Option('QQQ','20991218',500,'C'), request,
+            timestamp(request.time_from), timestamp(request.time_to), rth=True)
+    assert stopped.value.details['operation'] == 'OPTION_SESSION_VOLUME'
+    assert sent == cancelled == [42] and not requests(ib.wrapper)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('listed', [True, False])
 async def test_exact_listing_overlaps_cold_directory_and_obeys_membership(monkeypatch, listed):
     adapter = IBKRPaperAdapter({})
@@ -175,30 +194,31 @@ async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(mon
     async def listing(*args):
         pytest.fail('a bounded workbench query must not submit a wildcard')
 
-    async def details(_, key):
+    async def details(_, key, *, both_rights=False):
         nonlocal active, peak
+        assert both_rights
         active += 1
         peak = max(peak, active)
-        checked.append((key.strike, key.right))
+        checked.append(key.strike)
         await asyncio.sleep(0)
         active -= 1
         strike = int(key.strike)
-        contract = Option(symbol, '20991218', strike, key.right, 'SMART', multiplier='100',
-                          currency='USD', tradingClass=symbol, conId=2 * strike + int(key.right == 'P'),
-                          localSymbol=f'{symbol:<6}991218{key.right}{strike * 1000:08d}')
-        row = ContractDetails(contract=contract, underConId=100, underSymbol=symbol,
-                              underSecType='STK', validExchanges='SMART', minTick=.01)
-        if ambiguous and key.strike == '500' and key.right == 'C':
-            return [row, row]
-        return [row]
+        rows = []
+        for right in ('C', 'P'):
+            contract = Option(symbol, '20991218', strike, right, 'SMART', multiplier='100',
+                              currency='USD', tradingClass=symbol, conId=2 * strike + int(right == 'P'),
+                              localSymbol=f'{symbol:<6}991218{right}{strike * 1000:08d}')
+            rows.append(ContractDetails(contract=contract, underConId=100, underSymbol=symbol,
+                                        underSecType='STK', validExchanges='SMART', minTick=.01))
+        return [*rows, rows[0]] if ambiguous and key.strike == '500' else rows
 
     monkeypatch.setattr(adapter, '_option_read', connection)
     monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
     monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
     monkeypatch.setattr(adapter, '_details', details)
     page = await asyncio.wait_for(adapter.list_option_contracts(centered_query(symbol)), 1)
-    assert peak == 16 and checked[:4] == [('500', 'C'), ('500', 'P'), ('499', 'C'), ('499', 'P')]
-    assert len(set(checked)) == page.checked_candidates == 40
+    assert peak == 16 and checked[:4] == ['500', '499', '501', '498']
+    assert len(set(checked)) == 20 and page.checked_candidates == 40
     assert len(page.contracts) == len(page.bindings) == (39 if ambiguous else 40)
     assert page.complete == (not ambiguous) and page.next_cursor is None
 

@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from algo_trader_broker_sdk import BrokerCapabilityError
+from algo_trader_broker_sdk import BrokerCapabilityError, BrokerConnectionError
 from algo_trader_broker_sdk.options import (
     OptionHistoryRequest, OptionHistoryPage, OptionBar, OptionTrade, OptionQuote, check, timestamp,
 )
@@ -17,6 +17,7 @@ from .options_quotes import size
 
 BAR_SIZES = {**{f"{n}Min": f"{n} min" + ("s" if n != 1 else "") for n in (1, 2, 3, 5, 10, 15, 20, 30)},
              **{f"{n}Hour": f"{n} hour" + ("s" if n != 1 else "") for n in (1, 2, 3, 4, 8)}}
+SESSION_VOLUME_TIMEOUT = 3.25
 
 
 def wire(at):
@@ -68,7 +69,14 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False):
             return bool(errors) and all(code == 162 and "hmds query returned no data:" in message.lower()
                                         for code, message in errors)
         try:
-            rows = await asyncio.wait_for(future, adapter._qualification_timeout)
+            timeout = min(SESSION_VOLUME_TIMEOUT, adapter._qualification_timeout) if rth else adapter._qualification_timeout
+            rows = await asyncio.wait_for(future, timeout)
+        except TimeoutError as exc:
+            if not rth:
+                raise
+            raise BrokerConnectionError('IBKR did not complete the session volume read.',
+                details={'resource_kind':'OPTION_HISTORY', 'error_type':'TimeoutError',
+                         'operation':'OPTION_SESSION_VOLUME'}) from exc
         except RequestError:
             if not no_data():
                 raise
