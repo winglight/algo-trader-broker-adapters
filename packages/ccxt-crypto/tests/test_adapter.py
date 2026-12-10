@@ -561,6 +561,10 @@ async def test_market_order_uses_base_quantity_cash_and_client_identity() -> Non
     assert create[5] == {"tdMode": "cash", "clOrdId": "client123", "tgtCcy": "base_ccy"}
     assert result["identity"]["brokerOrderId"] == "10001"
     assert result["clientOrderId"] == "client123"
+    before_read = list(backend.calls)
+    snapshot = await adapter.reconcile_v2()
+    assert any(row["identity"]["brokerOrderId"] == "10001" for row in snapshot["orderUpdates"])
+    assert backend.calls == before_read
     await adapter.close()
 
 

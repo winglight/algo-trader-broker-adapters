@@ -84,6 +84,7 @@ class PerpetualContext:
         self._reconciliation_generation = 0
         self._last_reconciliation_monotonic: float | None = None
         self._reconciliation_lock = asyncio.Lock()
+        self._private_backfill_generation: int | None = None
         self._stream_tasks: list[asyncio.Task[None]] = []
         self._recovery_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -455,12 +456,12 @@ class PerpetualContext:
 
     async def place_order_v2(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         await self.ensure_connected()
-        self.cached_reconciliation_v2()
         if self._state != "trading_ready":
             raise BrokerOrderError("Perpetual adapter is not trading ready")
         target = str(_field(payload, "executionTargetId", "execution_target_id") or "")
         if target != self._settings.execution_target_id:
             raise BrokerOrderError("Execution target mismatch", code="execution_target_mismatch")
+        await self.native_snapshot()
         instrument = str(_field(payload, "instrumentId", "instrument_id") or "")
         symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
         if symbol is None or symbol not in self._rules:
@@ -709,6 +710,15 @@ class PerpetualContext:
                 await maybe
         return snapshot
 
+    async def native_snapshot(self) -> dict[str, Any]:
+        """Refresh a stale native receipt on demand, sharing the provider read."""
+        try:
+            return self.cached_reconciliation_v2()
+        except BrokerConnectionError:
+            await self.ensure_connected()
+            await self._reconcile_if_due()
+            return self.cached_reconciliation_v2()
+
     def cached_reconciliation_v2(self) -> dict[str, Any]:
         """Return the authoritative snapshot without starting provider I/O."""
 
@@ -741,9 +751,6 @@ class PerpetualContext:
             asyncio.create_task(self._watch_positions(), name="ccxt-perpetual.positions"),
             asyncio.create_task(self._watch_balance(), name="ccxt-perpetual.balance"),
             asyncio.create_task(
-                self._periodic_reconciliation(), name="ccxt-perpetual.reconciliation"
-            ),
-            asyncio.create_task(
                 self._market_data_heartbeat(), name="ccxt-perpetual.market-data-heartbeat"
             ),
         ]
@@ -756,26 +763,6 @@ class PerpetualContext:
                         name=f"ccxt-perpetual.{task_symbol}.{object_type}",
                     )
                 )
-
-    async def _periodic_reconciliation(self) -> None:
-        elapsed = 0
-        while True:
-            try:
-                await asyncio.sleep(self._settings.reconcile_interval_seconds)
-                elapsed += self._settings.reconcile_interval_seconds
-                force_runtime_validation = (
-                    elapsed >= self._settings.full_reconcile_interval_seconds
-                )
-                await self.reconcile_v2(
-                    force_runtime_validation=force_runtime_validation
-                )
-                if force_runtime_validation:
-                    elapsed = 0
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - fail closed on drift
-                await self._stream_failed("reconciliation", exc)
-                return
 
     async def _market_data_heartbeat(self) -> None:
         while True:
@@ -871,7 +858,7 @@ class PerpetualContext:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc):
+                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
@@ -908,7 +895,7 @@ class PerpetualContext:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc):
+                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
@@ -927,12 +914,26 @@ class PerpetualContext:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc):
+                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
                 await self._stream_failed("balance", exc)
                 return
+
+    async def _backfill_private_reset(self, exc: Exception) -> bool:
+        generation = getattr(exc, "details", {}).get("nextWebsocketGeneration")
+        if not self._connected:
+            return True
+        async with self._reconciliation_lock:
+            if generation is not None and generation == self._private_backfill_generation:
+                return True
+            try:
+                await self._reconcile_v2_unlocked(force_runtime_validation=False)
+            except Exception:
+                return False
+            self._private_backfill_generation = generation
+        return True
 
     def _cache_market_object(self, symbol: str, item: dict[str, Any]) -> None:
         by_type = {str(row["objectType"]): row for row in self._market_data_cache.get(symbol, [])}

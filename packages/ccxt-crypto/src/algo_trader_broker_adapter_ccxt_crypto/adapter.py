@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import monotonic
 from typing import Any
 
 from algo_trader_broker_adapter_ccxt_crypto_perpetual import PerpetualContext
@@ -171,10 +172,13 @@ class CCXTCryptoAdapter:
             Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
         ] = []
         self._resub_tasks: list[Callable[[], Awaitable[None]]] = []
+        self._private_backfill_lock = asyncio.Lock()
+        self._private_backfill_generation: int | None = None
         self._stream_tasks: list[asyncio.Task[None]] = []
         self._recovery_task: asyncio.Task[None] | None = None
         self._closing = False
         self._metadata_approval_required = False
+        self._markets_validated_at = 0.0
         self._fee_policy = CryptoSpotFeePolicy()
         self._reported_fee_tiers: dict[str, dict[str, str | None]] = {}
         self._public_streams_ready: set[str] = set()
@@ -508,7 +512,14 @@ class CCXTCryptoAdapter:
                     details={"symbol": symbol},
                 )
             rules[symbol] = rule
+        previous = {symbol: rule.metadata_hash for symbol, rule in self._rules.items()}
+        current = {symbol: rule.metadata_hash for symbol, rule in rules.items()}
+        if previous and previous != current:
+            self._metadata_approval_required = True
+            self._set_state("blocked", reason="market_metadata_changed")
+            raise BrokerConnectionError("OKX market metadata changed; operator acceptance is required")
         self._rules = rules
+        self._markets_validated_at = monotonic()
         LOGGER.warning(
             "OKX Demo market metadata accepted",
             extra={
@@ -585,7 +596,7 @@ class CCXTCryptoAdapter:
             raise order_error("only Market and Limit are supported", code="unsupported_order_type")
         if str(_field(payload, "timeInForce", "time_in_force") or "").upper() != "GTC":
             raise order_error("OKX Demo Phase 4 requires GTC", code="unsupported_time_in_force")
-        if not self._rules:
+        if not self._rules or monotonic() - self._markets_validated_at >= self._settings.full_reconcile_interval_seconds:
             await self._load_and_validate_markets()
         rule = self._rules[symbol]
         quantity = rule.quantize_quantity(
@@ -726,7 +737,7 @@ class CCXTCryptoAdapter:
             # Spot and perpetual share one adapter process, but their readiness
             # domains are independent. A recoverable Spot private-stream outage
             # must not turn a fresh Perpetual reconciliation snapshot into 503.
-            return self._perpetual.cached_reconciliation_v2()
+            return await self._perpetual.native_snapshot()
         await self.ensure_connected()
         if execution_target_id is None and self._perpetual is not None:
             raise BrokerConnectionError(
@@ -734,10 +745,7 @@ class CCXTCryptoAdapter:
             )
         if execution_target_id not in {None, self._settings.execution_target_id}:
             raise BrokerConnectionError("Unknown execution target")
-        # Private streams and the periodic reconciler continuously refresh the
-        # authoritative snapshot. Read endpoints must not start another fan-out
-        # of OKX REST calls: concurrent probes otherwise amplify a transient
-        # provider slowdown into request timeouts and readiness churn.
+        # Private stream reports update the cache seeded at connection.
         return self._reconciler.cached_snapshot()
 
     async def market_data_objects_v1(
@@ -931,35 +939,7 @@ class CCXTCryptoAdapter:
             asyncio.create_task(self._watch_orders(), name="ccxt-crypto.okx-demo.orders"),
             asyncio.create_task(self._watch_my_trades(), name="ccxt-crypto.okx-demo.trades"),
             asyncio.create_task(self._watch_balance(), name="ccxt-crypto.okx-demo.balance"),
-            asyncio.create_task(
-                self._periodic_reconciliation(),
-                name="ccxt-crypto.okx-demo.reconciliation",
-            ),
         ]
-
-    async def _periodic_reconciliation(self) -> None:
-        elapsed = 0
-        while True:
-            try:
-                await asyncio.sleep(self._settings.reconcile_interval_seconds)
-                elapsed += self._settings.reconcile_interval_seconds
-                await self._capture_reconciliation()
-                if elapsed >= self._settings.full_reconcile_interval_seconds:
-                    previous = {symbol: rule.metadata_hash for symbol, rule in self._rules.items()}
-                    await self._load_and_validate_markets()
-                    current = {symbol: rule.metadata_hash for symbol, rule in self._rules.items()}
-                    if previous != current:
-                        self._metadata_approval_required = True
-                        raise BrokerConnectionError(
-                            "OKX market metadata changed; operator acceptance is required",
-                            details={"previous": previous, "current": current},
-                        )
-                    elapsed = 0
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                await self._stream_failed("reconciliation", exc)
-                return
 
     async def _watch_orders(self) -> None:
         retry_delay = 1.0
@@ -975,7 +955,7 @@ class CCXTCryptoAdapter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc):
+                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
@@ -988,6 +968,7 @@ class CCXTCryptoAdapter:
             try:
                 self._balance = await self._client.watch_balance()
                 retry_delay = 1.0
+                await self._reconciler.record_balance(self._balance)
                 self._mark_private_stream_ready("balance")
                 if self._account_update_handler is not None:
                     await self._account_update_handler(
@@ -1000,7 +981,7 @@ class CCXTCryptoAdapter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc):
+                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
@@ -1021,23 +1002,32 @@ class CCXTCryptoAdapter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc):
+                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30.0)
                     continue
                 await self._stream_failed("trades", exc)
                 return
 
+    async def _backfill_private_reset(self, exc: Exception) -> bool:
+        generation = getattr(exc, "details", {}).get("nextWebsocketGeneration")
+        if not self._connected:
+            return True
+        async with self._private_backfill_lock:
+            if generation is not None and generation == self._private_backfill_generation:
+                return True
+            try:
+                await self._capture_reconciliation()
+            except Exception:
+                return False
+            self._private_backfill_generation = generation
+        return True
+
     @staticmethod
     def _private_websocket_was_reset(exc: Exception) -> bool:
-        """Recognize the client's completed, recoverable private WS reset."""
-
         details = getattr(exc, "details", None)
-        return bool(
-            isinstance(details, Mapping)
-            and details.get("websocketBoundary") == "private"
-            and details.get("nextWebsocketGeneration") is not None
-        )
+        return bool(isinstance(details, Mapping) and details.get("websocketBoundary") == "private"
+                    and details.get("nextWebsocketGeneration") is not None)
 
     async def _stream_failed(self, stream: str, exc: Exception) -> None:
         self._set_state("blocked", reason=f"private_{stream}_stream_failed")
@@ -1064,11 +1054,12 @@ class CCXTCryptoAdapter:
         """Single-flight bounded reconnect; reconciliation precedes readiness."""
 
         attempt = 0
-        while self._connected and not self._closing:
+        while self._connected and not self._closing and not self._metadata_approval_required:
             attempt += 1
             delay = min(30.0, float(2 ** (attempt - 1)))
             await asyncio.sleep(delay + random.uniform(0.0, delay * 0.25))
             try:
+                await self._load_and_validate_markets()
                 await self._capture_reconciliation(generation=self._generation + 1)
                 previous = asyncio.current_task()
                 stale, self._stream_tasks = self._stream_tasks, []

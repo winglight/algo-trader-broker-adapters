@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -89,6 +89,12 @@ class Reconciler:
         else:
             next_completed.append(order)
         self._legacy_snapshot = (tuple(next_open), tuple(next_completed), trades)
+        if self._snapshot is not None:
+            mapped = order_update(order, execution_target_id=self.settings.execution_target_id)
+            rows = self._snapshot["orderUpdates"]
+            self._snapshot["orderUpdates"] = [
+                row for row in rows if row["identity"]["brokerOrderId"] != order_id
+            ] + [mapped]
 
     def record_trade(self, trade: Mapping[str, Any]) -> None:
         """Fold a private fill stream row into the cached execution snapshot."""
@@ -112,6 +118,11 @@ class Reconciler:
                 next_trades.append(row)
         next_trades.append(trade)
         self._legacy_snapshot = (open_orders, completed_orders, tuple(next_trades))
+        if self._snapshot is not None:
+            mapped = fill(trade, execution_target_id=self.settings.execution_target_id)
+            self._snapshot["fills"] = [
+                row for row in self._snapshot["fills"] if row["brokerExecutionId"] != mapped["brokerExecutionId"]
+            ] + [mapped]
 
     async def snapshot(self) -> dict[str, Any]:
         async with self._lock:
@@ -162,71 +173,7 @@ class Reconciler:
             trades = list(trades_by_id.values())
 
             account_id = "okx-demo"
-            mapped_positions = positions(
-                balance,
-                account_id=account_id,
-                execution_target_id=self.settings.execution_target_id,
-            )
-            average_by_instrument = self._average_prices(trades)
-            for item in mapped_positions:
-                quantity = Decimal(item["quantityDecimal"])
-                if quantity == 0:
-                    continue
-                instrument = item["instrumentId"]
-                if instrument not in self._external_asset_baseline_quantities:
-                    self._external_asset_baseline_quantities[instrument] = quantity
-                baseline_quantity = self._external_asset_baseline_quantities[instrument]
-                baseline_average = self._external_asset_baselines.get(instrument)
-                if baseline_quantity > 0 and baseline_average is None:
-                    symbol = next(
-                        (
-                            candidate
-                            for candidate in self.settings.allowed_symbols
-                            if instrument_id(candidate) == instrument
-                        ),
-                        None,
-                    )
-                    if symbol is None:
-                        raise BrokerConnectionError(
-                            "OKX asset balance has no supported instrument mapping",
-                            details={"instrument_id": instrument},
-                        )
-                    ticker = await self.client.fetch_ticker(symbol)
-                    baseline_average = self._baseline_price(ticker)
-                    self._external_asset_baselines[instrument] = baseline_average
-
-                incremental_quantity = max(Decimal(0), quantity - baseline_quantity)
-                trade_average = average_by_instrument.get(instrument)
-                if baseline_quantity > 0 and incremental_quantity == 0:
-                    average = baseline_average
-                    item["positionGroupId"] = "external-asset-baseline"
-                    item["markPriceDecimal"] = canonical(baseline_average)
-                elif baseline_quantity > 0 and baseline_average is not None:
-                    incremental_average = trade_average or baseline_average
-                    average = (
-                        baseline_quantity * baseline_average
-                        + incremental_quantity * incremental_average
-                    ) / quantity
-                elif trade_average is not None:
-                    average = trade_average
-                else:
-                    symbol = next(
-                        (
-                            candidate
-                            for candidate in self.settings.allowed_symbols
-                            if instrument_id(candidate) == instrument
-                        ),
-                        None,
-                    )
-                    if symbol is None:
-                        raise BrokerConnectionError(
-                            "OKX asset balance has no supported instrument mapping",
-                            details={"instrument_id": instrument},
-                        )
-                    ticker = await self.client.fetch_ticker(symbol)
-                    average = self._baseline_price(ticker)
-                item["averagePriceDecimal"] = canonical(average)
-
+            mapped_positions = await self._value_positions(balance, trades)
             snapshot = {
                 "schemaVersion": "broker-reconciliation.v1",
                 "executionTargetId": self.settings.execution_target_id,
@@ -252,6 +199,86 @@ class Reconciler:
             )
             self._snapshot = deepcopy(snapshot)
             return snapshot
+
+    async def record_balance(self, balance: Mapping[str, Any]) -> None:
+        """Apply the broker's full balance payload without querying trade history."""
+        async with self._lock:
+            if self._snapshot is None or self._legacy_snapshot is None:
+                return
+            self._validate_balance_boundary(balance)
+            positions = await self._value_positions(balance, self._legacy_snapshot[2])
+            self._snapshot.update(positions=positions, balances=balance_payloads(
+                balance, account_id="okx-demo", execution_target_id=self.settings.execution_target_id,
+            ))
+
+    async def _value_positions(self, balance, trades):
+        account_id = "okx-demo"
+        mapped_positions = positions(
+            balance,
+            account_id=account_id,
+            execution_target_id=self.settings.execution_target_id,
+        )
+        average_by_instrument = self._average_prices(trades)
+        for item in mapped_positions:
+            quantity = Decimal(item["quantityDecimal"])
+            if quantity == 0:
+                continue
+            instrument = item["instrumentId"]
+            if instrument not in self._external_asset_baseline_quantities:
+                self._external_asset_baseline_quantities[instrument] = quantity
+            baseline_quantity = self._external_asset_baseline_quantities[instrument]
+            baseline_average = self._external_asset_baselines.get(instrument)
+            if baseline_quantity > 0 and baseline_average is None:
+                symbol = next(
+                    (
+                        candidate
+                        for candidate in self.settings.allowed_symbols
+                        if instrument_id(candidate) == instrument
+                    ),
+                    None,
+                )
+                if symbol is None:
+                    raise BrokerConnectionError(
+                        "OKX asset balance has no supported instrument mapping",
+                        details={"instrument_id": instrument},
+                    )
+                ticker = await self.client.fetch_ticker(symbol)
+                baseline_average = self._baseline_price(ticker)
+                self._external_asset_baselines[instrument] = baseline_average
+
+            incremental_quantity = max(Decimal(0), quantity - baseline_quantity)
+            trade_average = average_by_instrument.get(instrument)
+            if baseline_quantity > 0 and incremental_quantity == 0:
+                average = baseline_average
+                item["positionGroupId"] = "external-asset-baseline"
+                item["markPriceDecimal"] = canonical(baseline_average)
+            elif baseline_quantity > 0 and baseline_average is not None:
+                incremental_average = trade_average or baseline_average
+                average = (
+                    baseline_quantity * baseline_average
+                    + incremental_quantity * incremental_average
+                ) / quantity
+            elif trade_average is not None:
+                average = trade_average
+            else:
+                symbol = next(
+                    (
+                        candidate
+                        for candidate in self.settings.allowed_symbols
+                        if instrument_id(candidate) == instrument
+                    ),
+                    None,
+                )
+                if symbol is None:
+                    raise BrokerConnectionError(
+                        "OKX asset balance has no supported instrument mapping",
+                        details={"instrument_id": instrument},
+                    )
+                ticker = await self.client.fetch_ticker(symbol)
+                average = self._baseline_price(ticker)
+            item["averagePriceDecimal"] = canonical(average)
+
+        return mapped_positions
 
     @staticmethod
     def _deduplicate_orders(
@@ -293,7 +320,7 @@ class Reconciler:
                 )
 
     @staticmethod
-    def _average_prices(trades: list[Mapping[str, Any]]) -> dict[str, Decimal]:
+    def _average_prices(trades: Sequence[Mapping[str, Any]]) -> dict[str, Decimal]:
         quantities: dict[str, Decimal] = {}
         costs: dict[str, Decimal] = {}
         from .mapping import instrument_id

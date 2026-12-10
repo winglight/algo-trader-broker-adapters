@@ -423,6 +423,22 @@ async def test_fresh_cached_reconciliation_remains_readable_during_stream_recove
 
 
 @pytest.mark.asyncio
+async def test_stale_native_snapshot_is_refreshed_once_for_concurrent_requests() -> None:
+    backend = FakeBackend()
+    backend.fetch_balance = AsyncMock(wraps=backend.fetch_balance)
+    adapter = PerpetualContext(_settings(reconcile_interval_seconds=60), backend=backend)
+    await adapter.connect()
+    backend.fetch_balance.reset_mock()
+    adapter._last_reconciliation_monotonic = time.monotonic() - 121
+    try:
+        snapshots = await asyncio.gather(*(adapter.native_snapshot() for _ in range(4)))
+        assert all(snapshot == snapshots[0] for snapshot in snapshots)
+        backend.fetch_balance.assert_awaited_once()
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
 async def test_market_data_heartbeat_keeps_successful_target_refreshes() -> None:
     backend = FakeBackend()
     adapter = PerpetualContext(_settings(), backend=backend)
