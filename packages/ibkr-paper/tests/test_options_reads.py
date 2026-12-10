@@ -8,6 +8,7 @@ from copy import deepcopy
 import json
 from itertools import count
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,7 @@ from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 from algo_trader_broker_sdk import BrokerCapabilityError, BrokerContractError, SubmissionGate
 from algo_trader_broker_sdk.options_capabilities import require_options_extension
 from algo_trader_broker_sdk.options import (
-    OptionContractQuery, OptionScope, OptionVerifiedAccount, QualificationRequest,
+    BrokerOptionBinding, OptionContractQuery, OptionQuote, OptionScope, OptionVerifiedAccount, QualificationRequest,
     SnapshotRequest, option_contract_id, option_from_payload,
     OptionExecutionRequest, OptionLegIntent, ActivityQuery,
 )
@@ -151,6 +152,34 @@ async def test_cash_secured_put_native_capability(monkeypatch):
 @pytest.mark.asyncio
 async def test_standard_contract_discovery_qualification_and_live_snapshot(monkeypatch):
     await read_flow(monkeypatch, exercise_orders=True)
+
+
+@pytest.mark.asyncio
+async def test_option_execution_book_cache_requires_fresh_executable_quote_on_bound_account(monkeypatch):
+    scope = OptionScope('options/1.0', 'a'*64, 'fixture-profile', 1, 'fixture-account', 'paper')
+    adapter = IBKRPaperAdapter({})
+    bound = SimpleNamespace(scope=scope)
+    adapter._option_account_binding = bound
+    async def read(_request, operation):
+        return await operation(None, bound)
+    monkeypatch.setattr(adapter,'_option_read',read)
+    monkeypatch.setattr(adapter,'_option_bound_contracts',lambda request,**_: request.bindings)
+    at = options_reads.now_wire()
+    binding = BrokerOptionBinding(adapter_id='ibkr_paper',adapter_version='fixture',environment='paper',
+        account_scope=scope.account,canonical_id='opt_'+'b'*64,broker_contract_id='1590',local_symbol='SPY OPT',
+        exchange='SMART',qualified_at=at,metadata_version='fixture')
+    request = SnapshotRequest(**dataclass_to_payload(scope),bindings=(binding,),feed='IBKR_LIVE',purpose='PROTECTION',
+        max_age_ms=1000,max_leg_skew_ms=1000)
+    quote = OptionQuote(binding.canonical_id,'1.25','1.3',5,7,at,at,'IBKR','IBKR_LIVE','EXECUTABLE',scope.account,
+        None,None,None,None,None,None,None,None,None)
+    assert await adapter.option_cached_executable_snapshot(request) is None
+    adapter._remember_option_book(bound,quote)
+    assert (await adapter.option_cached_executable_snapshot(request)).quotes == (quote,)
+    adapter._remember_option_book(bound,replace(quote,quality='RESEARCH_ONLY'))
+    assert await adapter.option_cached_executable_snapshot(request) is None
+    adapter._remember_option_book(bound,quote)
+    adapter._option_account_binding = SimpleNamespace(scope=replace(scope,expected_generation=2))
+    assert await adapter.option_cached_executable_snapshot(request) is None
 
 
 @pytest.mark.asyncio

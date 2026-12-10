@@ -150,6 +150,7 @@ class IBOptionReads:
         self._option_account_read_lock = asyncio.Lock()
         self._option_account_evidence = deque(maxlen=32)
         self._option_live_observed = None
+        self._option_live_books = OrderedDict()
         self._option_bar_registry = {}
         self._option_bar_owner_tokens = set()
         self._option_reference_quotes = OrderedDict()
@@ -187,6 +188,7 @@ class IBOptionReads:
             self._option_flex_pages.clear()
             self._option_history_pages.clear()
             self._option_live_observed = None
+            self._option_live_books.clear()
             for flight in self._option_reference_reads.values():
                 flight.task.cancel()
             self._option_reference_reads.clear()
@@ -773,6 +775,8 @@ class IBOptionReads:
                 result = await with_references(self, ib, request, contracts, result, closed, deadline, pending=pending)
             finally:
                 await cancel_reference_reads(pending)
+            for quote in result.quotes:
+                self._remember_option_book(bound, quote)
             if result.complete and all(quote.quality == "EXECUTABLE" for quote in result.quotes):
                 self._option_live_observed = (bound.scope, result.observed_at)
             return result
@@ -793,6 +797,42 @@ class IBOptionReads:
                     self._option_research_reads -= 1
                     self._option_research_lines -= lines
                     slots.notify_all()
+        return await self._option_read(request, read)
+
+    def _remember_option_book(self, bound, quote):
+        if bound != self._option_account_binding or quote.feed != FEED:
+            return
+        books = self._option_live_books
+        prior = books.get(quote.canonical_id)
+        if prior is not None and timestamp(prior.quote_at) > timestamp(quote.quote_at):
+            return
+        books[quote.canonical_id] = quote
+        books.move_to_end(quote.canonical_id)
+        while len(books) > 512:
+            books.popitem(last=False)
+
+    async def option_cached_executable_snapshot(self, request):
+        from algo_trader_broker_sdk.options import OptionMarketSnapshot
+
+        check(type(request) is SnapshotRequest and request.feed == FEED and request.purpose == 'PROTECTION',
+              'The execution book cache requires a scoped executable quote request')
+
+        async def read(_ib, bound):
+            if bound != self._option_account_binding:
+                return None
+            self._option_bound_contracts(request, fresh=True)
+            quotes = tuple(self._option_live_books.get(binding.canonical_id) for binding in request.bindings)
+            if not all(quote is not None and quote.quality == 'EXECUTABLE' for quote in quotes):
+                return None
+            now = datetime.now(timezone.utc)
+            clocks = [timestamp(quote.quote_at) for quote in quotes]
+            skew = (max(clocks) - min(clocks)) // timedelta(milliseconds=1)
+            if (not min(clocks) <= max(clocks) <= now
+                    or now - min(clocks) >= timedelta(milliseconds=request.max_age_ms)
+                    or skew > request.max_leg_skew_ms):
+                return None
+            return OptionMarketSnapshot(str(uuid4()), quotes, (), True, skew, now_wire())
+
         return await self._option_read(request, read)
 
     def _option_bound_contracts(self, request, *, fresh=False):

@@ -79,6 +79,7 @@ async def stream_quotes(adapter, request):
                     quote = quote_from_sides(binding, ticker, sides[id(ticker)], request,
                         native_greeks=greeks.observation(req_id, binding, ticker.marketDataType), observations=observations[id(ticker)])
                     if quote is not None:
+                        adapter._remember_option_book(bound, quote)
                         yield quote
             try:
                 await asyncio.wait_for(changed.wait(), 1)

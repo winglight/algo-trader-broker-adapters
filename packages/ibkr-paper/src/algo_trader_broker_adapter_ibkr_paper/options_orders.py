@@ -7,6 +7,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import json
+import logging
+from time import perf_counter
 from types import SimpleNamespace
 
 from algo_trader_broker_sdk import BrokerCapabilityError, BrokerContractError, BrokerOrderError, SubmissionGate, dataclass_to_payload
@@ -21,6 +23,8 @@ from algo_trader_broker_sdk.submission_gate import order_fingerprint
 
 from .options_account_native import observe_callbacks, raw_bytes, raw_value
 from .options_reads import contract_from_details, now_wire
+
+log = logging.getLogger(__name__)
 
 
 def build_order(request, contracts, account, client_id, order_id, shape, *, preview=False):
@@ -255,6 +259,7 @@ class IBOptionOrders:
             raise BrokerContractError("IB submission evidence remains unresolved") from exc
 
     async def submit_option_order_guarded(self, request, gate):
+        entered = perf_counter()
         check(type(request) is OptionExecutionRequest and type(gate) is SubmissionGate
               and gate.retain_native is not None, "IB option submission needs a durable native preparation gate")
 
@@ -331,6 +336,8 @@ class IBOptionOrders:
                     # No await/reconnect helper is permitted between the final
                     # gate and this synchronous native send.
                     ib.placeOrder(contract, order)
+                    log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f',
+                             request.command_id, now_wire(), (perf_counter()-entered)*1000)
                     try:
                         await asyncio.wait_for(ready.wait(), 2.0)
                     except asyncio.TimeoutError:
