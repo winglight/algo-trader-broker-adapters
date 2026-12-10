@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -28,13 +28,27 @@ def next_day(at):
     return (local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc)
 
 
-async def native_page(adapter, ib, contract, request, start, end):
+def session_bars(request, start, end):
+    # Only a completed, single-page US options session can bypass the
+    # ordinary chart/tick lane. Include half days and late-closing ETFs.
+    if (request.purpose != "RESEARCH" or request.data_kind != "BAR" or request.timeframe != "15Min"
+            or request.cursor is not None or len(request.bindings) != 1 or end > datetime.now(timezone.utc)):
+        return False
+    ny = ZoneInfo("America/New_York")
+    opening, close = start.astimezone(ny), end.astimezone(ny)
+    return (opening.date() == close.date() and opening.weekday() < 5 and opening.time() == time(9, 30)
+            and close.time() in (time(13), time(13, 15), time(16), time(16, 15))
+            and request.limit * timedelta(minutes=15) >= end - start)
+
+
+async def native_page(adapter, ib, contract, request, start, end, *, rth=False):
     from ib_async.wrapper import RequestError
-    # Serialize option history across owners on this connection. The existing
-    # IB client also applies its global outbound-message rate limit.
-    loop = asyncio.get_running_loop()
-    await asyncio.sleep(max(0, adapter._option_history_next - loop.time()))
-    adapter._option_history_next = loop.time() + 1
+    # IB's small-bar pacing rules apply to bars <=30s. Session bars have
+    # their own connection-wide bound and still use the client's send queue.
+    if not rth:
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(max(0, adapter._option_history_next - loop.time()))
+        adapter._option_history_next = loop.time() + 1
     req_id = ib.client.getReqId()
     future = start_request(ib.wrapper, req_id, contract)
     errors = []
@@ -46,7 +60,7 @@ async def native_page(adapter, ib, contract, request, start, end):
         if request.data_kind == "BAR":
             until = end.replace(microsecond=0) + (timedelta(seconds=1) if end.microsecond else timedelta())
             ib.client.reqHistoricalData(req_id, contract, until.strftime("%Y%m%d-%H:%M:%S"),
-                "1 D", BAR_SIZES[request.timeframe], "TRADES", False, 2, False, [])
+                "1 D", BAR_SIZES[request.timeframe], "TRADES", rth, 2, False, [])
         else:
             ib.client.reqHistoricalTicks(req_id, contract, start.strftime("%Y%m%d-%H:%M:%S"), "", 1000,
                 "BID_ASK" if request.data_kind == "QUOTE" else "TRADES", False, False, [])
@@ -102,8 +116,10 @@ async def read_history(adapter, request):
     query.pop("cursor")
     start, end = timestamp(request.time_from), timestamp(request.time_to)
 
+    rth = session_bars(request, start, end)
+
     async def read(ib, bound):
-        async with adapter._option_history_lock:
+        async with (adapter._option_session_bar_slots if rth else adapter._option_history_lock):
             contracts = adapter._option_bound_contracts(request)
             if request.cursor is None:
                 index, position, pending = 0, start, ()
@@ -118,7 +134,7 @@ async def read_history(adapter, request):
                 if expiry < datetime.now(ZoneInfo("America/New_York")).date():
                     raise BrokerCapabilityError("IB does not provide expired option history", code="EXPIRED_OPTION_HISTORY_UNAVAILABLE")
                 chunk_end = min(position + timedelta(days=1), end)
-                rows = await native_page(adapter, ib, contract, request, position, chunk_end)
+                rows = await native_page(adapter, ib, contract, request, position, chunk_end, rth=rth)
                 observed = []
                 previous = None
                 for row in rows:

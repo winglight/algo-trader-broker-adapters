@@ -15,7 +15,7 @@ from ._native_fixture import market_data, requests, start_market_data
 from algo_trader_broker_adapter_ibkr_paper.native_requests import find_ticker_request
 from ib_async import IB, ContractDetails, Option, OptionChain, Stock, Order, OrderState
 
-from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
+from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter, options_reads
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 from algo_trader_broker_sdk import BrokerCapabilityError, BrokerContractError, SubmissionGate
@@ -30,6 +30,7 @@ from algo_trader_broker_sdk import dataclass_to_payload
 
 @pytest.mark.asyncio
 async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
+    monkeypatch.setattr(options_reads, 'option_session_date', lambda _: '2026-11-24')
     from types import SimpleNamespace
     scope = OptionScope('options/1.0', 'a'*64, 'fixture-profile', 1, 'fixture-account', 'paper')
     adapter = IBKRPaperAdapter({})
@@ -74,6 +75,7 @@ async def test_expirations_and_atm_page_check_distinct_native_work(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_unbounded_exact_expiry_pages_actual_listings_without_qualifying_guessed_strikes(monkeypatch):
+    monkeypatch.setattr(options_reads, 'option_session_date', lambda _: '2026-11-24')
     from types import SimpleNamespace
     from ib_async.wrapper import RequestError
 
@@ -119,6 +121,10 @@ async def test_unbounded_exact_expiry_pages_actual_listings_without_qualifying_g
     assert [(c.key.strike, c.key.right) for c in (*first.contracts, *last.contracts)] == [
         ('140', 'C'), ('145', 'C'), ('150', 'P')]
     assert [binding.broker_contract_id for binding in (*first.bindings, *last.bindings)] == ['1', '2', '3']
+    # Exercise broker errors on a cold listing, after proving warm reuse.
+    assert (await adapter.list_option_contracts(query)).contracts == first.contracts
+    assert len(calls) == 1
+    monkeypatch.setattr(options_reads, 'NATIVE_EXPIRY_LISTING_TTL', 0)
     error_code = 200
     empty = await adapter.list_option_contracts(query)
     assert empty.complete and not empty.contracts and empty.next_cursor is None

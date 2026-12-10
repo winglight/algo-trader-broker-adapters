@@ -1,0 +1,263 @@
+"""Exercise native chain I/O overlap without an IB connection."""
+import asyncio
+from dataclasses import asdict, replace
+from itertools import count
+from types import SimpleNamespace
+
+import pytest
+from ib_async import IB, Option
+
+from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
+from algo_trader_broker_adapter_ibkr_paper.options_history import session_bars
+from algo_trader_broker_sdk.options import (
+    BrokerOptionBinding, OptionContractQuery, OptionHistoryRequest, OptionScope, timestamp,
+)
+from ._native_fixture import requests, settle_request
+
+SCOPE = OptionScope('options/1.0', 'a' * 64, 'fixture', 1, 'account', 'paper')
+
+
+def history(index):
+    binding = BrokerOptionBinding('ibkr', '1', 'paper', SCOPE.account, f'opt_{index:064x}', str(index),
+                                  'fixture', 'SMART', '2025-12-01T12:00:00Z', '1')
+    return OptionHistoryRequest(**asdict(SCOPE), bindings=(binding,), feed='provider_native',
+        purpose='RESEARCH', max_age_ms=30000, max_leg_skew_ms=2000, data_kind='BAR',
+        time_from='2025-12-01T14:30:00Z', time_to='2025-12-01T21:00:00Z',
+        adjustment='raw', cursor=None, limit=1500, timeframe='15Min')
+
+
+@pytest.mark.parametrize('start, close', [
+    ('2025-07-02T13:30:00Z', '2025-07-02T20:15:00Z'),
+    ('2025-11-28T14:30:00Z', '2025-11-28T18:00:00Z'),
+    ('2025-11-28T14:30:00Z', '2025-11-28T18:15:00Z'),
+])
+def test_late_and_short_sessions_follow_new_york_time(start, close):
+    query = replace(history(1), time_from=start, time_to=close)
+    assert session_bars(query, timestamp(start), timestamp(close))
+
+
+@pytest.mark.parametrize('change', [
+    {'timeframe': '1Min'}, {'data_kind': 'TRADE'}, {'data_kind': 'QUOTE'}, {'limit': 5},
+    {'time_from': '2025-12-01T14:00:00Z'}, {'time_to': '2025-12-02T21:00:00Z'},
+    {'cursor': 'another-page'}, {'purpose': 'PROTECTION'}, {'purpose': 'ENTRY'},
+])
+def test_only_whole_session_research_bars_use_volume_slots(change):
+    query = replace(history(1), **change)
+    assert not session_bars(query, timestamp(query.time_from), timestamp(query.time_to))
+
+
+@pytest.mark.asyncio
+async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(monkeypatch):
+    ib, adapter = IB(), IBKRPaperAdapter({})
+    ids = count(1)
+    sent, cancelled = [], []
+    full, replaced = asyncio.Event(), asyncio.Event()
+
+    async def connection(_, operation):
+        return await operation(ib, SimpleNamespace(scope=SCOPE))
+
+    def bars(req_id, contract, end, duration, interval, what, rth, *_):
+        assert (duration, interval, what, rth) == ('1 D', '15 mins', 'TRADES', True)
+        sent.append(req_id)
+        if len(sent) == 8:
+            full.set()
+        if len(sent) == 9:
+            replaced.set()
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_bound_contracts', lambda r: [
+        Option('QQQ', '20991218', 500, 'C', conId=int(r.bindings[0].broker_contract_id))])
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: next(ids))
+    monkeypatch.setattr(ib.client, 'reqHistoricalData', bars)
+    monkeypatch.setattr(ib.client, 'cancelHistoricalData', cancelled.append)
+    adapter._option_history_next = next_tick = asyncio.get_running_loop().time() + 60
+    tasks = [asyncio.create_task(adapter.option_history(history(i))) for i in range(1, 10)]
+    tick = asyncio.create_task(adapter.option_history(replace(history(10), data_kind='TRADE')))
+    try:
+        await asyncio.wait_for(full.wait(), 1)
+        assert len(sent) == len(requests(ib.wrapper)) == 8 and not tick.done()
+        assert adapter._option_history_next == next_tick
+        tasks[0].cancel()
+        await asyncio.wait_for(replaced.wait(), 1)
+        assert cancelled == [sent[0]] and len(requests(ib.wrapper)) == 8
+        for req_id in sent[1:]:
+            settle_request(ib.wrapper, req_id, [])
+        pages = await asyncio.gather(*tasks[1:])
+        assert all(page.complete and not page.bars for page in pages)
+        assert not requests(ib.wrapper) and not tick.done()
+    finally:
+        for task in [*tasks, tick]:
+            task.cancel()
+        await asyncio.gather(*tasks, tick, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listed', [True, False])
+async def test_exact_listing_overlaps_cold_directory_and_obeys_membership(monkeypatch, listed):
+    adapter = IBKRPaperAdapter({})
+    started, finished = asyncio.Event(), asyncio.Event()
+    query = OptionContractQuery(**asdict(SCOPE), underlying='QQQ', expiry_from='2099-12-18',
+        expiry_to='2099-12-18', right=None, strike_min=None, strike_max=None, cursor=None, limit=40)
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def directory(_, symbol):
+        await asyncio.wait_for(started.wait(), 1)
+        return 100, SimpleNamespace(expirations={'20991218'} if listed else set())
+
+    async def listing(_, bound, symbol, expiry):
+        assert (symbol, expiry) == ('QQQ', '20991218')
+        started.set()
+        try:
+            if not listed:
+                await asyncio.Future()
+            return (), '2025-12-01T12:00:00Z', 0, 0, False
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
+    monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
+    page = await adapter.list_option_contracts(query)
+    assert page.complete and not page.contracts and finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_directory_and_known_unlisted_date_skip_native_listing(monkeypatch):
+    adapter = IBKRPaperAdapter({})
+    query = OptionContractQuery(**asdict(SCOPE), underlying='QQQ', expiry_from='2099-12-18',
+        expiry_to='2099-12-18', right=None, strike_min=None, strike_max=None, cursor=None, limit=40)
+    calls = []
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def directory(_, symbol):
+        return 100, SimpleNamespace(expirations=set())
+
+    async def listing(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
+    monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
+    assert (await adapter.list_option_contracts(replace(query, expirations_only=True))).listed_expirations == ()
+    assert not (await adapter.list_option_contracts(query)).contracts
+    assert not calls
+
+
+def centered_query(symbol='SPY', **changes):
+    query = OptionContractQuery(**asdict(SCOPE), underlying=symbol, expiry_from='2099-12-18',
+        expiry_to='2099-12-18', right=None, strike_min='490', strike_max='510', strike_center='500',
+        cursor=None, limit=40)
+    return replace(query, **changes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('symbol, failure', [('SPY', 'slow'), ('QQQ', 'timeout'), ('SPY', 'ambiguous')])
+async def test_bounded_cold_window_falls_back_to_every_exact_key(monkeypatch, symbol, failure):
+    from ib_async import ContractDetails
+    from algo_trader_broker_adapter_ibkr_paper import options_reads
+
+    adapter = IBKRPaperAdapter({})
+    started, stopped = asyncio.Event(), asyncio.Event()
+    checked, active, peak = [], 0, 0
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def directory(_, root):
+        await asyncio.wait_for(started.wait(), 1)
+        return 100, SimpleNamespace(expirations={'20991218'}, strikes={400, *range(490, 510), 550})
+
+    async def listing(_, bound, root, expiry):
+        assert (root, expiry) == (symbol, '20991218')
+        started.set()
+        try:
+            if failure == 'slow':
+                await asyncio.Future()
+            raise TimeoutError
+        finally:
+            stopped.set()
+
+    async def details(_, key):
+        nonlocal active, peak
+        assert stopped.is_set()
+        active += 1
+        peak = max(peak, active)
+        checked.append((key.strike, key.right))
+        await asyncio.sleep(0)
+        active -= 1
+        strike = int(key.strike)
+        contract = Option(symbol, '20991218', strike, key.right, 'SMART', multiplier='100',
+                          currency='USD', tradingClass=symbol, conId=2 * strike + int(key.right == 'P'),
+                          localSymbol=f'{symbol:<6}991218{key.right}{strike * 1000:08d}')
+        row = ContractDetails(contract=contract, underConId=100, underSymbol=symbol,
+                              underSecType='STK', validExchanges='SMART', minTick=.01)
+        if failure == 'ambiguous' and key.strike == '500' and key.right == 'C':
+            return [row, row]
+        return [row]
+
+    monkeypatch.setattr(options_reads, 'CENTERED_EXPIRY_LISTING_SECONDS', .02)
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
+    monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
+    monkeypatch.setattr(adapter, '_details', details)
+    page = await asyncio.wait_for(adapter.list_option_contracts(centered_query(symbol)), 1)
+    assert peak == 8 and checked[:4] == [('500', 'C'), ('500', 'P'), ('499', 'C'), ('499', 'P')]
+    assert len(set(checked)) == page.checked_candidates == 40
+    assert len(page.contracts) == len(page.bindings) == (39 if failure == 'ambiguous' else 40)
+    assert page.complete == (failure != 'ambiguous') and page.next_cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [{'limit': 4}, {'strike_page': 0}, {'right': 'C'}, {'underlying': 'IWM'}])
+async def test_narrow_queries_do_not_start_a_speculative_listing(monkeypatch, change):
+    adapter = IBKRPaperAdapter({})
+    calls = []
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def directory(_, symbol):
+        await asyncio.sleep(0)
+        return 100, SimpleNamespace(expirations={'20991218'}, strikes={499, 500})
+
+    async def listing(*args):
+        calls.append(args)
+
+    async def details(*args):
+        return []
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
+    monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
+    monkeypatch.setattr(adapter, '_details', details)
+    assert (await adapter.list_option_contracts(centered_query(**change))).complete
+    assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('options', [{}, {'strike_min': None, 'strike_max': None, 'strike_center': None}])
+async def test_large_or_unbounded_listing_timeout_never_reports_a_partial_page(monkeypatch, options):
+    adapter = IBKRPaperAdapter({})
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def directory(_, symbol):
+        return 100, SimpleNamespace(expirations={'20991218'}, strikes=set(range(490, 511)))
+
+    async def listing(*args):
+        raise TimeoutError
+
+    async def details(*args):
+        pytest.fail('must not truncate a larger universe to the first 40 contracts')
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
+    monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
+    monkeypatch.setattr(adapter, '_details', details)
+    with pytest.raises(TimeoutError):
+        await adapter.list_option_contracts(centered_query(**options))

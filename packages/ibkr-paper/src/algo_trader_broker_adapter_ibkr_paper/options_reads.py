@@ -36,6 +36,7 @@ FEED = "IBKR_LIVE"
 OPTION_EXPIRY_ZONE = ZoneInfo("America/New_York")
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
+CENTERED_EXPIRY_LISTING_SECONDS = 0.8
 NATIVE_EXPIRY_LISTING_TTL = 90
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
@@ -137,6 +138,7 @@ class IBOptionReads:
         self._option_flex_pages = OrderedDict()
         self._option_history_pages = OrderedDict()
         self._option_history_lock = asyncio.Lock()
+        self._option_session_bar_slots = asyncio.Semaphore(8)
         self._option_history_next = 0.0
         self._option_account_read_lock = asyncio.Lock()
         self._option_account_evidence = deque(maxlen=32)
@@ -367,17 +369,10 @@ class IBOptionReads:
                     self._option_expiry_listings.popitem(last=False)
             return details, observed, round((dispatched-started)*1000), round((received-dispatched)*1000), False
 
-    async def _listed_expiry_page(self, ib, bound, request, *, parameters=None):
+    def _listed_expiry_page(self, bound, request, *, under_id=None, listing=None):
         query = replace(request, cursor=None)
         if request.cursor is None:
-            under_id, chain = parameters if parameters is not None else await self._option_chain_parameters(ib, request.underlying)
-            native_expiry = request.expiry_from.replace('-', '')
-            if native_expiry not in chain.expirations:
-                return ContractPage((), None, True, now_wire())
-            # IB option parameters pool strikes across expiries. Only this
-            # native exact-expiry listing proves actual Call/Put identities.
-            details, observed, queue_ms, native_ms, reused = await self._option_expiry_listing(
-                ib, bound, request.underlying, native_expiry)
+            details, observed, queue_ms, native_ms, reused = listing
             mapped = perf_counter()
             exact = {}
             matches_expiry = False
@@ -446,8 +441,8 @@ class IBOptionReads:
             if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
                 return ContractPage((), None, True, now_wire(),
                                     listed_expirations=() if request.expirations_only else None)
-            if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
-                return await self._listed_expiry_page(ib, bound, request)
+            if exact_expiry and request.cursor in self._option_expiry_pages:
+                return self._listed_expiry_page(bound, request)
             query = asdict(request)
             query.pop("cursor")
             observed = now_wire()
@@ -456,30 +451,62 @@ class IBOptionReads:
                 check(page is not None and page[0] == query and timestamp(observed) < page[4], "Invalid or expired IB catalog cursor")
                 _, under_id, candidates, offset, _, unresolved = page
             else:
-                under_id, chain = await self._option_chain_parameters(ib, request.underlying)
-                first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
-                expiries = sorted(expiry for expiry in chain.expirations if re.fullmatch(r"\d{8}", expiry)
-                                  and first_date <= expiry <= request.expiry_to.replace("-", ""))
-                if request.expirations_only:
-                    listed = tuple(f"{value[:4]}-{value[4:6]}-{value[6:]}" for value in expiries)
-                    return ContractPage((), None, True, now_wire(), listed_expirations=listed)
-                strikes = sorted({native_decimal(strike) for strike in chain.strikes}, key=Decimal)
-                strikes = [strike for strike in strikes if Decimal(strike) > 0
-                           and (request.strike_min is None or Decimal(strike) >= Decimal(request.strike_min))
-                           and (request.strike_max is None or Decimal(strike) <= Decimal(request.strike_max))]
-                if request.strike_center is not None:
-                    center = Decimal(request.strike_center)
-                    strikes.sort(key=lambda strike: (abs(Decimal(strike) - center), Decimal(strike)))
-                rights = (request.right,) if request.right else ("C", "P")
-                check(len(expiries) * len(strikes) * len(rights) <= 10000, "Narrow the IB contract query bounds")
-                candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
-                if (exact_expiry and request.strike_center is not None and request.strike_page is None
-                        and min(len(candidates),request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES):
-                    # The normal workbench page otherwise fans out one native
-                    # qualification per Call/Put in several semaphore waves.
-                    # Ask IB once for this exact SMART expiry and locally keep
-                    # only genuinely listed, validated contracts in the range.
-                    return await self._listed_expiry_page(ib, bound, request, parameters=(under_id, chain))
+                # Speculate only for a full exact expiry or the dense two-sided
+                # workbench window. Small/indexed requests keep their old cost.
+                centered = (exact_expiry and request.strike_center is not None and request.strike_page is None)
+                window = (centered and request.underlying in {'SPY', 'QQQ'} and request.limit == 40
+                          and request.right is None and request.strike_min is not None and request.strike_max is not None)
+                native_expiry = request.expiry_from.replace('-', '')
+                deadline = asyncio.get_running_loop().time() + CENTERED_EXPIRY_LISTING_SECONDS
+                listing = (asyncio.create_task(self._option_expiry_listing(ib, bound, request.underlying, native_expiry))
+                           if exact_expiry and (unbounded or window) else None)
+                try:
+                    under_id, chain = await self._option_chain_parameters(ib, request.underlying)
+                    first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
+                    expiries = sorted(expiry for expiry in chain.expirations if re.fullmatch(r"\d{8}", expiry)
+                                      and first_date <= expiry <= request.expiry_to.replace("-", ""))
+                    if request.expirations_only:
+                        listed = tuple(f"{value[:4]}-{value[4:6]}-{value[6:]}" for value in expiries)
+                        return ContractPage((), None, True, now_wire(), listed_expirations=listed)
+                    if not expiries:
+                        return ContractPage((), None, True, now_wire(),
+                                            checked_candidates=0 if request.strike_center is not None else None)
+                    if unbounded and exact_expiry:
+                        return self._listed_expiry_page(bound, request, under_id=under_id, listing=await listing)
+                    strikes = sorted({native_decimal(strike) for strike in chain.strikes}, key=Decimal)
+                    strikes = [strike for strike in strikes if Decimal(strike) > 0
+                               and (request.strike_min is None or Decimal(strike) >= Decimal(request.strike_min))
+                               and (request.strike_max is None or Decimal(strike) <= Decimal(request.strike_max))]
+                    if request.strike_center is not None:
+                        center = Decimal(request.strike_center)
+                        strikes.sort(key=lambda strike: (abs(Decimal(strike) - center), Decimal(strike)))
+                    rights = (request.right,) if request.right else ("C", "P")
+                    check(len(expiries) * len(strikes) * len(rights) <= 10000, "Narrow the IB contract query bounds")
+                    candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
+                    if centered and min(len(candidates), request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES:
+                        if listing is None:
+                            listing = asyncio.create_task(self._option_expiry_listing(
+                                ib, bound, request.underlying, native_expiry))
+                        # Only fall back when *all* candidate identities fit
+                        # one bounded page. A truncated ladder is not a catalog.
+                        fallback = (len(candidates) <= min(request.limit, 40)
+                                    and request.strike_min is not None and request.strike_max is not None)
+                        try:
+                            async with asyncio.timeout_at(deadline if fallback else None):
+                                result = await listing
+                        except TimeoutError:
+                            if not fallback:
+                                raise
+                            LOG.info("IB slow expiry listing, checking exact contracts symbol=%s expiry=%s candidates=%d",
+                                     request.underlying, request.expiry_from, len(candidates))
+                        else:
+                            return self._listed_expiry_page(bound, request, under_id=under_id, listing=result)
+                finally:
+                    if listing is not None and not listing.done():
+                        listing.cancel()
+                        await asyncio.gather(listing, return_exceptions=True)
+                    elif listing is not None and not listing.cancelled():
+                        listing.exception()  # A rejected directory can finish after the listing failed.
                 offset, unresolved = (request.strike_page or 0) * request.limit, False
             contracts, bindings = [], []
             unverified = 0
