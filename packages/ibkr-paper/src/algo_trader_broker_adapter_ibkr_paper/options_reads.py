@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import logging
+from math import ceil, floor
 import re
 from time import perf_counter
 from uuid import uuid4
@@ -37,6 +38,7 @@ OPTION_EXPIRY_ZONE = ZoneInfo("America/New_York")
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
 WORKBENCH_EXACT_CANDIDATES = 80
+WORKBENCH_SPECULATIVE_STRIKES = 16
 NATIVE_EXPIRY_LISTING_TTL = 90
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
@@ -256,16 +258,16 @@ class IBOptionReads:
         async with self._option_bulk_catalog_reads, self._option_catalog_reads, self._option_contract_detail_slots:
             return await self._details(ib, key)
 
-    async def _workbench_details(self, ib, keys):
+    async def _workbench_strike_details(self, ib, key):
+        async with self._option_contract_detail_slots:
+            return await self._details(ib, key, both_rights=True)
+
+    async def _workbench_details(self, ib, keys, prefetched):
         # A fixed strike and expiry can return both rights in one request.
         # Every candidate still passes the same exact per-right validation.
         strikes = {(key.expiry, key.strike): key for key in keys}
-
-        async def read(key):
-            async with self._option_contract_detail_slots:
-                return await self._details(ib, key, both_rights=True)
-
-        responses = await asyncio.gather(*(read(key) for key in strikes.values()), return_exceptions=True)
+        responses = await asyncio.gather(*(prefetched.get(identity) or self._workbench_strike_details(ib, key)
+            for identity, key in strikes.items()), return_exceptions=True)
         by_strike = dict(zip(strikes, responses, strict=True))
         results = []
         for key in keys:
@@ -273,6 +275,24 @@ class IBOptionReads:
             results.append(details if isinstance(details, BaseException) else
                            [detail for detail in details if detail.contract.right == key.right])
         return results
+
+    def _workbench_strike_hints(self, request, native_expiry):
+        low, high = Decimal(request.strike_min), Decimal(request.strike_max)
+        count = floor(high) - ceil(low) + 1
+        if not 0 < count <= WORKBENCH_SPECULATIVE_STRIKES:
+            return ()
+        known = self._option_parameters.get((self._option_connection, request.underlying))
+        if known is not None:
+            clock, _, chain = known
+            # A fresh parameter cache makes speculation unnecessary.
+            if asyncio.get_running_loop().time() - clock < 60 or native_expiry not in chain.expirations:
+                return ()
+            return tuple(sorted(Decimal(str(strike)) for strike in chain.strikes
+                if low <= Decimal(str(strike)) <= high))[:WORKBENCH_SPECULATIVE_STRIKES]
+        # For dense ETF windows, overlap tentative whole-dollar strikes with
+        # reqSecDefOptParams. The verified parameter set decides the actual
+        # candidates and includes additional strikes absent from these hints.
+        return range(ceil(low), floor(high) + 1)
 
     async def _option_chain_parameters(self, ib, symbol):
         connection, account = self._option_connection, self._option_account_binding
@@ -472,7 +492,7 @@ class IBOptionReads:
                             and request.right is None and request.strike_min is not None
                             and request.strike_max is not None)
 
-        async def read(ib, bound):
+        async def read_catalog(ib, bound, prefetched):
             if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
                 return ContractPage((), None, True, now_wire(),
                                     listed_expirations=() if request.expirations_only else None)
@@ -492,6 +512,11 @@ class IBOptionReads:
                 native_expiry = request.expiry_from.replace('-', '')
                 listing = (asyncio.create_task(self._option_expiry_listing(ib, bound, request.underlying, native_expiry))
                            if exact_expiry and unbounded else None)
+                if workbench_window:
+                    for strike in self._workbench_strike_hints(request, native_expiry):
+                        key = OptionContractKey(request.underlying, request.expiry_from, "C",
+                            native_decimal(strike), "USD", 100, "AMERICAN", "PHYSICAL", "STANDARD_100_SHARES")
+                        prefetched[(key.expiry,key.strike)] = asyncio.create_task(self._workbench_strike_details(ib, key))
                 try:
                     under_id, chain = await self._option_chain_parameters(ib, request.underlying)
                     first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
@@ -538,13 +563,14 @@ class IBOptionReads:
             started = perf_counter()
             fast_window = workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES
             if fast_window:
-                results = await self._workbench_details(ib, keys)
+                results = await self._workbench_details(ib, keys, prefetched)
             else:
                 results = await asyncio.gather(*(self._catalog_details(
                     ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
             log = LOG.info if fast_window else LOG.debug
-            log("IB bounded option catalog symbol=%s expiry=%s candidates=%d paired=%s elapsed_ms=%d",
-                      request.underlying, request.expiry_from, len(keys), fast_window, round((perf_counter()-started)*1000))
+            log("IB bounded option catalog symbol=%s expiry=%s candidates=%d paired=%s prefetched=%d elapsed_ms=%d",
+                      request.underlying, request.expiry_from, len(keys), fast_window, len(prefetched),
+                      round((perf_counter()-started)*1000))
             for key, details in zip(keys, results, strict=True):
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
                     unverified += 1
@@ -584,6 +610,16 @@ class IBOptionReads:
                                 checked_candidates=len(keys) if request.strike_center is not None else None,
                                 next_strike_page=next_strike_page,
                                 unverified_candidates=unverified if request.strike_page is not None else None)
+
+        async def read(ib, bound):
+            prefetched = {}
+            try:
+                return await read_catalog(ib, bound, prefetched)
+            finally:
+                for task in prefetched.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*prefetched.values(), return_exceptions=True)
 
         return await self._option_read(request, read)
 

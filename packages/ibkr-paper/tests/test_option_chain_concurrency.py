@@ -224,6 +224,45 @@ async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(mon
 
 
 @pytest.mark.asyncio
+async def test_cold_workbench_overlaps_bounded_strike_hints_with_native_parameters(monkeypatch):
+    from ib_async import ContractDetails
+
+    adapter = IBKRPaperAdapter({})
+    hints_started = asyncio.Event()
+    calls = []
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(scope=SCOPE))
+
+    async def parameters(_, symbol):
+        await hints_started.wait()
+        assert sorted(calls) == ['499', '500', '501']
+        return 100, SimpleNamespace(expirations={'20991218'}, strikes={500, 500.5})
+
+    async def details(_, key, *, both_rights=False):
+        assert both_rights
+        calls.append(key.strike)
+        if len(calls) == 3:
+            hints_started.set()
+        strike = float(key.strike)
+        return [ContractDetails(contract=Option('QQQ', '20991218', strike, right, 'SMART',
+            multiplier='100', currency='USD', tradingClass='QQQ', conId=int(strike * 2) * 2 + index,
+            localSymbol=f'QQQ   991218{right}{int(strike * 1000):08d}'),
+            underConId=100, underSymbol='QQQ', underSecType='STK', validExchanges='SMART', minTick=.01)
+            for index, right in enumerate(('C', 'P'))]
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', parameters)
+    monkeypatch.setattr(adapter, '_details', details)
+    request = centered_query('QQQ', strike_min='499', strike_max='501')
+    page = await asyncio.wait_for(adapter.list_option_contracts(request), 1)
+    assert calls == ['499', '500', '501', '500.5']
+    assert page.complete and page.checked_candidates == 4
+    assert {(row.key.strike, row.key.right) for row in page.contracts} == {
+        ('500','C'), ('500','P'), ('500.5','C'), ('500.5','P')}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('change', [{'limit': 4}, {'strike_page': 0}, {'right': 'C'}, {'underlying': 'IWM'}])
 async def test_narrow_queries_do_not_start_a_speculative_listing(monkeypatch, change):
     adapter = IBKRPaperAdapter({})
