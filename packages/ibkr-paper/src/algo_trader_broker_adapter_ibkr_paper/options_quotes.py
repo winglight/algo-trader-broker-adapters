@@ -14,6 +14,7 @@ from .options_greeks import GreekCapture, normalized_greeks
 
 
 CLOSED_GREEKS_GRACE_SECONDS = 0.35
+OPEN_INTEREST_FEED = "IBKR_OPEN_INTEREST"
 
 
 def amount(value):
@@ -31,7 +32,7 @@ def size(value):
     return int(number) if number == number.to_integral_value() else None
 
 
-async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
+async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), open_interest_only=False):
     from ib_async import Ticker
 
     subscriptions, ticks, observations, changed = [], {}, {}, asyncio.Event()
@@ -75,7 +76,7 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
             register_ticker(ib.wrapper, req_id, ticker, contract)
             subscriptions.append((req_id, ticker))
             greeks.register(req_id)
-            ib.client.reqMktData(req_id, contract, "100,101", False, False, [])
+            ib.client.reqMktData(req_id, contract, "101" if open_interest_only else "100,101", False, False, [])
         deadline = loop.time() + timeout
         bound_subscriptions = tuple(zip(request.bindings, subscriptions, strict=True))
         # IB may first deliver -1/NaN sides (including when changing to frozen
@@ -92,10 +93,16 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
                                 normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[:4])))
                        for binding, (req_id, ticker) in bound_subscriptions)
 
-        await wait_until(books_ready, deadline)
+        def observed_interest(ticker):
+            return ticker.marketDataType == 1 and 'oi' in observations[id(ticker)]
+
+        if open_interest_only:
+            await wait_until(lambda: all(observed_interest(ticker) for _, ticker in subscriptions), deadline)
+        else:
+            await wait_until(books_ready, deadline)
         # BBO can precede generic OI/volume callbacks. Let research hydration
         # receive those observations within the original request deadline.
-        if request.purpose == 'RESEARCH':
+        if request.purpose == 'RESEARCH' and not open_interest_only:
             # Closed books are acquired concurrently through historical BID_ASK.
             # Keep the metrics budget, then release the quote lines promptly
             # when the broker has sent OI and volume, even without model ticks.
@@ -120,6 +127,14 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset()):
             sides = ticks[id(ticker)]
             native = greeks.observation(req_id, binding, ticker.marketDataType)
             metrics = observations[id(ticker)]
+            if open_interest_only:
+                if not observed_interest(ticker):
+                    missing.append(binding.canonical_id)
+                    continue
+                # Generic tick 101 arrives independently of the option price.
+                # A zero for this contract's own right is an observation.
+                sides, native = {}, None
+                metrics = {key: metrics[key] for key in ('oi', 'oi_observed_at')}
             quote = quote_from_sides(binding, ticker, sides, request, received=received,
                 native_greeks=native, observations=metrics)
             if quote is None:

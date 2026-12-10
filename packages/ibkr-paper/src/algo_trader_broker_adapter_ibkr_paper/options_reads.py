@@ -672,11 +672,18 @@ class IBOptionReads:
             async with self._option_frozen_read:
                 return await self._option_read(request, frozen)
 
-        check(type(request) is SnapshotRequest and request.feed == FEED, "IB snapshot requires explicit IBKR_LIVE feed")
-        from .options_quotes import read_snapshot
+        from .options_quotes import OPEN_INTEREST_FEED, read_snapshot
+        check(type(request) is SnapshotRequest and request.feed in (FEED, OPEN_INTEREST_FEED),
+              "IB snapshot requires an explicit supported feed")
+        open_interest_only = request.feed == OPEN_INTEREST_FEED
+        if open_interest_only:
+            check(request.purpose == 'RESEARCH' and len(request.bindings) <= 40,
+                  'IB open interest snapshots are restricted to bounded research reads')
 
         async def read(ib, bound):
             contracts = self._option_bound_contracts(request, fresh=True)
+            if open_interest_only:
+                return await read_snapshot(ib, request, contracts, timeout=1.35, open_interest_only=True)
             from .options_quote_references import with_references, start_reference_reads, cancel_reference_reads
             closed = closed_bindings(self, request, datetime.now(timezone.utc))
             deadline = asyncio.get_running_loop().time() + self._qualification_timeout

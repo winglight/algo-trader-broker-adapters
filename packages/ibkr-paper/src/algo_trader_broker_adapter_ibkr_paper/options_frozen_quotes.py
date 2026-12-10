@@ -23,7 +23,8 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
     selected = [(binding, contract) for binding, contract in zip(request.bindings, contracts, strict=True)
                 if binding.canonical_id in closed]
     rows = []
-    observations, native_greeks = {}, {}
+    observations, native_greeks, books = {}, {}, {}
+    by_ticker = {}
     if selected:
         ib = IB()
         retain_quote_observations(ib.wrapper)
@@ -33,7 +34,17 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
 
         def update(tickers):
             for ticker in tickers:
-                capture_observations(ticker, observations.setdefault(id(ticker), {}), started)
+                identity = id(ticker)
+                if ticker.marketDataType != 2 or identity not in by_ticker:
+                    continue
+                capture_observations(ticker, observations.setdefault(identity, {}), started)
+                binding, req_id = by_ticker[identity]
+                if (native := greeks.observation(req_id, binding, 2)) is not None:
+                    native_greeks[identity] = native
+                if (book := frozen_book(ticker)) is not None:
+                    # Preserve a valid frozen pair at receipt. The gateway
+                    # can subsequently send missing sides or a type change.
+                    books[identity] = (*book, size(ticker.bidSize), size(ticker.askSize), now_wire())
             changed.set()
 
         ib.pendingTickersEvent += update
@@ -50,12 +61,13 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                     ticker = ib.reqMktData(contract, '', False, False)
                     req_id = find_ticker_request(ib.wrapper, ticker, contract)
                     greeks.register(req_id)
-                    rows.append((binding, ticker, req_id))
+                    rows.append((binding, ticker))
+                    by_ticker[id(ticker)] = (binding, req_id)
                 # A single illiquid contract must not hold every frozen
                 # price until the socket's full timeout.
                 try:
                     async with asyncio.timeout(1.5 if not request.prefer_closed_reference else None):
-                        while any(frozen_book(ticker) is None for _, ticker, _ in rows):
+                        while any(id(ticker) not in books for _, ticker in rows):
                             changed.clear()
                             await changed.wait()
                 except TimeoutError:
@@ -65,8 +77,8 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 # longer because the table already has its frozen books.
                 def metrics_pending():
                     return any('volume' not in observations.get(id(ticker), {})
-                               or not 0 < (greeks.rows.get(req_id, (None, {}))[1].get('implied_vol') or 0) < 1e53
-                               for _, ticker, req_id in rows)
+                               or normalized_greeks(native_greeks.get(id(ticker)))[4] in (None, '0')
+                               for _, ticker in rows)
 
                 if metrics_pending():
                     try:
@@ -79,27 +91,25 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
         except OSError:
             pass  # Preserve any sides received before the display deadline.
         finally:
-            native_greeks = {req_id: greeks.observation(req_id, binding, 2) for binding, ticker, req_id in rows
-                             if ticker.marketDataType == 2}
             greeks.close()
             ib.disconnect()
 
     received = now_wire()
     quotes = []
-    for binding, ticker, req_id in rows:
-        book = frozen_book(ticker)
-        if ticker.marketDataType == 2:
-            native = native_greeks[req_id]
-            metrics = observations.get(id(ticker), {})
-            if book is None and native is None and 'volume' not in metrics:
-                continue
-            # Frozen callbacks lack the original exchange bid/ask clock.
-            # This feed's timestamp is its receipt, never a pricing reference.
-            bid, ask = book or (None, None)
-            quotes.append(OptionQuote(binding.canonical_id, bid, ask, size(ticker.bidSize), size(ticker.askSize),
-                received, received, 'IBKR', FROZEN_FEED, 'RESEARCH_ONLY', request.account,
-                *normalized_greeks(native), None, None, native, reference_pricing_allowed=False,
-                volume=metrics.get('volume'), volume_as_of=metrics.get('volume_as_of')))
+    for binding, ticker in rows:
+        identity = id(ticker)
+        native = native_greeks.get(identity)
+        metrics = observations.get(identity, {})
+        book = books.get(identity)
+        if book is None and native is None and 'volume' not in metrics:
+            continue
+        # Frozen callbacks lack the exchange clock. The pair's own receipt
+        # stays separate from a later refresh of the model Greeks.
+        bid, ask, bid_size, ask_size, book_received = book or (None, None, None, None, received)
+        quotes.append(OptionQuote(binding.canonical_id, bid, ask, bid_size, ask_size,
+            book_received, received, 'IBKR', FROZEN_FEED, 'RESEARCH_ONLY', request.account,
+            *normalized_greeks(native), None, None, native, reference_pricing_allowed=False,
+            volume=metrics.get('volume'), volume_as_of=metrics.get('volume_as_of')))
     present = {quote.canonical_id for quote in quotes}
     missing = tuple(binding.canonical_id for binding in request.bindings if binding.canonical_id not in present)
     return OptionMarketSnapshot(str(uuid4()), tuple(quotes), missing, not missing, 0, received)

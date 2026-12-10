@@ -357,8 +357,42 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
     assert snapshot.missing_contract_ids == identities[1:]
     quote, = snapshot.quotes
     assert (quote.canonical_id, quote.bid, quote.ask, quote.feed) == (identities[0], '2', '2.1', 'IBKR_FROZEN')
-    assert quote.received_at == quote.quote_at and quote.reference_pricing_allowed is False
+    assert quote.quote_at <= quote.received_at and quote.reference_pricing_allowed is False
     assert quote.oi is None
     assert quote.volume == 126 and quote.volume_as_of and quote.volume_date is None
     assert (quote.iv_decimal, quote.delta) == ('0.31', '0.56')
     assert quote.greeks_as_of and quote.native_greeks.observed_at == quote.greeks_as_of
+
+
+@pytest.mark.asyncio
+async def test_live_open_interest_snapshot_accepts_zero_and_never_returns_prices(monkeypatch):
+    from algo_trader_broker_adapter_ibkr_paper.options_quotes import OPEN_INTEREST_FEED, read_snapshot
+
+    ib = IB()
+    native = Option('QQQ', '20261209', 650, 'P', 'SMART', conId=123)
+    binding = N(canonical_id=CID, broker_contract_id='123')
+    request = N(bindings=(binding,), purpose='RESEARCH', prefer_closed_reference=False,
+                max_age_ms=30000, account='fixture', feed=OPEN_INTEREST_FEED)
+    cancelled = []
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 42)
+    monkeypatch.setattr(ib.client, 'cancelMktData', cancelled.append)
+
+    def subscribe(req_id, _, generic, *args):
+        assert generic == '101'
+        def publish():
+            ib.wrapper.lastTime = datetime.now(timezone.utc)
+            ib.wrapper.marketDataType(req_id, 1)
+            ib.wrapper.priceSizeTick(req_id, 1, 2, 10)
+            ib.wrapper.priceSizeTick(req_id, 2, 2.1, 10)
+            ib.wrapper.tickSize(req_id, 27, 456)
+            ib.wrapper.tickSize(req_id, 28, 0)
+            ib.wrapper.tcpDataProcessed()
+        asyncio.get_running_loop().call_soon(publish)
+
+    monkeypatch.setattr(ib.client, 'reqMktData', subscribe)
+    snapshot = await asyncio.wait_for(read_snapshot(ib, request, [native], timeout=8, open_interest_only=True), 1)
+    quote, = snapshot.quotes
+    assert (quote.oi, quote.quality) == (0, 'MISSING')
+    assert quote.oi_observed_at and quote.oi_date is None
+    assert quote.bid is quote.ask is quote.volume is None
+    assert cancelled == [42] and not market_data(ib.wrapper)
