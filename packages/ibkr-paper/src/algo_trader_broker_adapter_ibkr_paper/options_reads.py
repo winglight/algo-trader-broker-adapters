@@ -140,6 +140,8 @@ class IBOptionReads:
         self._option_history_pages = OrderedDict()
         self._option_history_lock = asyncio.Lock()
         self._option_session_bar_slots = asyncio.Semaphore(8)
+        from .options_volume_connection import OptionVolumeConnection
+        self._option_volume_connection = OptionVolumeConnection()
         self._option_history_next = 0.0
         self._option_account_read_lock = asyncio.Lock()
         self._option_account_evidence = deque(maxlen=32)
@@ -169,6 +171,7 @@ class IBOptionReads:
             return
         if self._option_account_binding != verified or self._option_connection != state["connected_since"]:
             self._option_recovery_bindings.clear()
+            self._option_volume_connection.close()
             for entry in self._option_bar_registry.values():
                 entry.fail(BrokerConnectionError("IB option bar binding invalidated"))
                 entry.task.cancel()

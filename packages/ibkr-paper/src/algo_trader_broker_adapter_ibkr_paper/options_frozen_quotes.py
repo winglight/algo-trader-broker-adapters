@@ -51,9 +51,15 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                     req_id = find_ticker_request(ib.wrapper, ticker, contract)
                     greeks.register(req_id)
                     rows.append((binding, ticker, req_id))
-                while any(frozen_book(ticker) is None for _, ticker, _ in rows):
-                    changed.clear()
-                    await changed.wait()
+                # A single illiquid contract must not hold every frozen
+                # price until the socket's full timeout.
+                try:
+                    async with asyncio.timeout(1.5 if not request.prefer_closed_reference else None):
+                        while any(frozen_book(ticker) is None for _, ticker, _ in rows):
+                            changed.clear()
+                            await changed.wait()
+                except TimeoutError:
+                    pass
                 # The same broker packet usually has the session volume and
                 # model Greeks. The follow-up for missing Greeks can wait
                 # longer because the table already has its frozen books.

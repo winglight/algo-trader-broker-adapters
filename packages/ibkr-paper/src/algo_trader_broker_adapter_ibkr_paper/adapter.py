@@ -252,11 +252,13 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         await self._client.connect()
 
     async def disconnect(self, reason: str | None = None) -> None:
+        self._option_volume_connection.close()
         if getattr(self, "_option_event_binding", None) is not None:
             self.set_option_event_handler(self._option_event_binding, None)
         await self._client.disconnect(reason=reason)
 
     async def reconnect(self, *, reason: str | None = None) -> None:
+        self._option_volume_connection.close()
         await self._client.reconnect(reason=reason)
 
     async def ensure_connected(self) -> None:

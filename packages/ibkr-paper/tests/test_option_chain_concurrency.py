@@ -54,7 +54,7 @@ async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(mon
     full, replaced = asyncio.Event(), asyncio.Event()
 
     async def connection(_, operation):
-        return await operation(ib, SimpleNamespace(scope=SCOPE))
+        return await operation(ib, SimpleNamespace(scope=SCOPE, native_account_ref="test-account"))
 
     def bars(req_id, contract, end, duration, interval, what, rth, *_):
         assert (duration, interval, what, rth) == ('1 D', '15 mins', 'TRADES', True)
@@ -64,7 +64,11 @@ async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(mon
         if len(sent) == 9:
             replaced.set()
 
+    async def volume_connection(active, account, operation):
+        assert account == 'test-account'
+        return await operation(ib)
     monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter._option_volume_connection, 'run', volume_connection)
     monkeypatch.setattr(adapter, '_option_bound_contracts', lambda r: [
         Option('QQQ', '20991218', 500, 'C', conId=int(r.bindings[0].broker_contract_id))])
     monkeypatch.setattr(ib.client, 'getReqId', lambda: next(ids))

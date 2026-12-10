@@ -134,7 +134,12 @@ async def read_history(adapter, request):
                 if expiry < datetime.now(ZoneInfo("America/New_York")).date():
                     raise BrokerCapabilityError("IB does not provide expired option history", code="EXPIRED_OPTION_HISTORY_UNAVAILABLE")
                 chunk_end = min(position + timedelta(days=1), end)
-                rows = await native_page(adapter, ib, contract, request, position, chunk_end, rth=rth)
+                if rth:
+                    async def read_volume(history_ib):
+                        return await native_page(adapter, history_ib, contract, request, position, chunk_end, rth=True)
+                    rows = await adapter._option_volume_connection.run(ib, bound.native_account_ref, read_volume)
+                else:
+                    rows = await native_page(adapter, ib, contract, request, position, chunk_end)
                 observed = []
                 previous = None
                 for row in rows:
