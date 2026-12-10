@@ -306,7 +306,8 @@ async def test_closed_research_finishes_when_metrics_arrive_without_live_book(mo
 
 
 @pytest.mark.asyncio
-async def test_frozen_reference_reads_on_separate_socket_without_entering_live_quote_evidence(monkeypatch):
+@pytest.mark.parametrize('fallback_mode', [None, 1, 3])
+async def test_frozen_reference_reads_on_separate_socket_without_entering_live_quote_evidence(monkeypatch, fallback_mode):
     from algo_trader_broker_adapter_ibkr_paper.options_frozen_quotes import read_frozen_snapshot
 
     identities = tuple(f'opt_{i:064x}' for i in range(3))
@@ -335,7 +336,9 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
             ticker = start_market_data(self.wrapper, req_id, contract)
             def publish():
                 self.wrapper.lastTime = datetime.now(timezone.utc)
-                self.wrapper.marketDataType(req_id, 2 if contract.right == 'C' else 1)
+                mode = 2 if contract.right == 'C' else fallback_mode
+                if mode is not None:
+                    self.wrapper.marketDataType(req_id, mode)
                 self.wrapper.priceSizeTick(req_id, 1, 2, 10)
                 self.wrapper.priceSizeTick(req_id, 2, 2.1, 12)
                 self.wrapper.tickSize(req_id, 8, 126)
@@ -354,14 +357,22 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
         set(identities[:2]), timeout=.025)
 
     assert calls == ['connect', 'frozen', 'C', 'P', 'disconnect']
-    assert snapshot.missing_contract_ids == identities[1:]
-    quote, = snapshot.quotes
+    assert snapshot.missing_contract_ids == (identities[2:] if fallback_mode == 1 else identities[1:])
+    quote = snapshot.quotes[0]
     assert (quote.canonical_id, quote.bid, quote.ask, quote.feed) == (identities[0], '2', '2.1', 'IBKR_FROZEN')
     assert quote.quote_at <= quote.received_at and quote.reference_pricing_allowed is False
     assert quote.oi is None
     assert quote.volume == 126 and quote.volume_as_of and quote.volume_date is None
     assert (quote.iv_decimal, quote.delta) == ('0.31', '0.56')
     assert quote.greeks_as_of and quote.native_greeks.observed_at == quote.greeks_as_of
+    if fallback_mode == 1:
+        import json
+        fallback = snapshot.quotes[1]
+        assert fallback.canonical_id == identities[1] and fallback.quality == 'RESEARCH_ONLY'
+        assert (fallback.iv_decimal, fallback.delta) == ('0.31', '0.56')
+        assert fallback.bid is fallback.ask is fallback.volume is fallback.oi is None
+        assert fallback.reference_pricing_allowed is False
+        assert json.loads(fallback.native_greeks.raw_json)['market_data_type'] == 1
 
 
 @pytest.mark.asyncio

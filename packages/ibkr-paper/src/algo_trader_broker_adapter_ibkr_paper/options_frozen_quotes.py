@@ -35,12 +35,21 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
         def update(tickers):
             for ticker in tickers:
                 identity = id(ticker)
-                if ticker.marketDataType != 2 or identity not in by_ticker:
+                mode = ticker.marketDataType
+                if mode not in (1, 2) or identity not in by_ticker:
+                    continue
+                binding, req_id = by_ticker[identity]
+                # Gateway can answer a frozen request with type 1 and still
+                # supply valid model computation (tick 13). Keep that evidence
+                # with its actual mode. Only type 2 supplies a frozen book.
+                native = greeks.observation(req_id, binding, mode)
+                previous = native_greeks.get(identity)
+                if (native is not None and (previous is None or native.observed_at > previous.observed_at)
+                        and any(value is not None for value in normalized_greeks(native)[:5])):
+                    native_greeks[identity] = native
+                if mode != 2:
                     continue
                 capture_observations(ticker, observations.setdefault(identity, {}), started)
-                binding, req_id = by_ticker[identity]
-                if (native := greeks.observation(req_id, binding, 2)) is not None:
-                    native_greeks[identity] = native
                 if (book := frozen_book(ticker)) is not None:
                     # Preserve a valid frozen pair at receipt. The gateway
                     # can subsequently send missing sides or a type change.
@@ -59,6 +68,7 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 ib.reqMarketDataType(2)
                 for binding, contract in selected:
                     ticker = ib.reqMktData(contract, '', False, False)
+                    ticker.marketDataType = 0  # Wait for Gateway's type callback.
                     req_id = find_ticker_request(ib.wrapper, ticker, contract)
                     greeks.register(req_id)
                     rows.append((binding, ticker))
@@ -76,8 +86,8 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 # model Greeks. The follow-up for missing Greeks can wait
                 # longer because the table already has its frozen books.
                 def metrics_pending():
-                    return any('volume' not in observations.get(id(ticker), {})
-                               or normalized_greeks(native_greeks.get(id(ticker)))[4] in (None, '0')
+                    return any(normalized_greeks(native_greeks.get(id(ticker)))[4] in (None, '0')
+                               or ticker.marketDataType == 2 and 'volume' not in observations.get(id(ticker), {})
                                for _, ticker in rows)
 
                 if metrics_pending():
