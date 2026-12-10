@@ -347,6 +347,8 @@ class IBOptionReads:
             started = perf_counter()
             try:
                 async with self._option_catalog_reads:
+                    if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
+                        return (), now_wire(), 0, 0, False
                     dispatched = perf_counter()
                     details = tuple(await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout))
                     received = perf_counter()
@@ -433,14 +435,14 @@ class IBOptionReads:
 
     async def list_option_contracts(self, request):
         check(type(request) is OptionContractQuery, "Expected an exact option contract query")
-        if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
-            return ContractPage((), None, True, now_wire())
         exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
         unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
-        if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
-            return await self._option_read(request, lambda ib, bound: self._listed_expiry_page(ib, bound, request))
 
         async def read(ib, bound):
+            if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
+                return ContractPage((), None, True, now_wire())
+            if exact_expiry and (unbounded or request.cursor in self._option_expiry_pages):
+                return await self._listed_expiry_page(ib, bound, request)
             query = asdict(request)
             query.pop("cursor")
             observed = now_wire()
