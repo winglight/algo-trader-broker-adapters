@@ -155,35 +155,24 @@ def centered_query(symbol='SPY', **changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('symbol, failure', [('SPY', 'slow'), ('QQQ', 'timeout'), ('SPY', 'ambiguous')])
-async def test_bounded_cold_window_falls_back_to_every_exact_key(monkeypatch, symbol, failure):
+@pytest.mark.parametrize('symbol, ambiguous', [('SPY', False), ('QQQ', True)])
+async def test_bounded_cold_window_verifies_every_exact_key_without_wildcard(monkeypatch, symbol, ambiguous):
     from ib_async import ContractDetails
-    from algo_trader_broker_adapter_ibkr_paper import options_reads
 
     adapter = IBKRPaperAdapter({})
-    started, stopped = asyncio.Event(), asyncio.Event()
     checked, active, peak = [], 0, 0
 
     async def connection(_, operation):
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
     async def directory(_, root):
-        await asyncio.wait_for(started.wait(), 1)
         return 100, SimpleNamespace(expirations={'20991218'}, strikes={400, *range(490, 510), 550})
 
-    async def listing(_, bound, root, expiry):
-        assert (root, expiry) == (symbol, '20991218')
-        started.set()
-        try:
-            if failure == 'slow':
-                await asyncio.Future()
-            raise TimeoutError
-        finally:
-            stopped.set()
+    async def listing(*args):
+        pytest.fail('a bounded workbench query must not submit a wildcard')
 
     async def details(_, key):
         nonlocal active, peak
-        assert stopped.is_set()
         active += 1
         peak = max(peak, active)
         checked.append((key.strike, key.right))
@@ -195,20 +184,19 @@ async def test_bounded_cold_window_falls_back_to_every_exact_key(monkeypatch, sy
                           localSymbol=f'{symbol:<6}991218{key.right}{strike * 1000:08d}')
         row = ContractDetails(contract=contract, underConId=100, underSymbol=symbol,
                               underSecType='STK', validExchanges='SMART', minTick=.01)
-        if failure == 'ambiguous' and key.strike == '500' and key.right == 'C':
+        if ambiguous and key.strike == '500' and key.right == 'C':
             return [row, row]
         return [row]
 
-    monkeypatch.setattr(options_reads, 'CENTERED_EXPIRY_LISTING_SECONDS', .02)
     monkeypatch.setattr(adapter, '_option_read', connection)
     monkeypatch.setattr(adapter, '_option_chain_parameters', directory)
     monkeypatch.setattr(adapter, '_option_expiry_listing', listing)
     monkeypatch.setattr(adapter, '_details', details)
     page = await asyncio.wait_for(adapter.list_option_contracts(centered_query(symbol)), 1)
-    assert peak == 8 and checked[:4] == [('500', 'C'), ('500', 'P'), ('499', 'C'), ('499', 'P')]
+    assert peak == 16 and checked[:4] == [('500', 'C'), ('500', 'P'), ('499', 'C'), ('499', 'P')]
     assert len(set(checked)) == page.checked_candidates == 40
-    assert len(page.contracts) == len(page.bindings) == (39 if failure == 'ambiguous' else 40)
-    assert page.complete == (failure != 'ambiguous') and page.next_cursor is None
+    assert len(page.contracts) == len(page.bindings) == (39 if ambiguous else 40)
+    assert page.complete == (not ambiguous) and page.next_cursor is None
 
 
 @pytest.mark.asyncio
@@ -239,7 +227,7 @@ async def test_narrow_queries_do_not_start_a_speculative_listing(monkeypatch, ch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('options', [{}, {'strike_min': None, 'strike_max': None, 'strike_center': None}])
+@pytest.mark.parametrize('options', [{'strike_min': '450', 'strike_max': '550'}, {'strike_min': None, 'strike_max': None, 'strike_center': None}])
 async def test_large_or_unbounded_listing_timeout_never_reports_a_partial_page(monkeypatch, options):
     adapter = IBKRPaperAdapter({})
 
@@ -247,7 +235,7 @@ async def test_large_or_unbounded_listing_timeout_never_reports_a_partial_page(m
         return await operation(None, SimpleNamespace(scope=SCOPE))
 
     async def directory(_, symbol):
-        return 100, SimpleNamespace(expirations={'20991218'}, strikes=set(range(490, 511)))
+        return 100, SimpleNamespace(expirations={'20991218'}, strikes=set(range(400, 601)))
 
     async def listing(*args):
         raise TimeoutError

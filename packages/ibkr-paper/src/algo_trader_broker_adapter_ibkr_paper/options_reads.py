@@ -36,7 +36,7 @@ FEED = "IBKR_LIVE"
 OPTION_EXPIRY_ZONE = ZoneInfo("America/New_York")
 LOG = logging.getLogger(__name__)
 CENTERED_EXPIRY_BULK_MIN_CANDIDATES = 12
-CENTERED_EXPIRY_LISTING_SECONDS = 0.8
+WORKBENCH_EXACT_CANDIDATES = 80
 NATIVE_EXPIRY_LISTING_TTL = 90
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
@@ -129,6 +129,7 @@ class IBOptionReads:
         self._option_pages = OrderedDict()
         self._option_expiry_pages = OrderedDict()
         self._option_catalog_reads = asyncio.Semaphore(8)
+        self._option_contract_detail_slots = asyncio.Semaphore(16)
         self._option_bulk_catalog_reads = asyncio.Semaphore(6)
         self._option_parameters = OrderedDict()
         self._option_parameter_keys = WeakValueDictionary()
@@ -242,11 +243,14 @@ class IBOptionReads:
             return ()
         return await asyncio.wait_for(ib.reqContractDetailsAsync(native_contract(key)), self._qualification_timeout)
 
-    async def _catalog_details(self, ib, key, *, foreground=False):
-        if foreground:
-            async with self._option_catalog_reads:
+    async def _catalog_details(self, ib, key, *, foreground=False, workbench=False):
+        if workbench:
+            async with self._option_contract_detail_slots:
                 return await self._details(ib, key)
-        async with self._option_bulk_catalog_reads, self._option_catalog_reads:
+        if foreground:
+            async with self._option_catalog_reads, self._option_contract_detail_slots:
+                return await self._details(ib, key)
+        async with self._option_bulk_catalog_reads, self._option_catalog_reads, self._option_contract_detail_slots:
             return await self._details(ib, key)
 
     async def _option_chain_parameters(self, ib, symbol):
@@ -348,7 +352,7 @@ class IBOptionReads:
                                 exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
             started = perf_counter()
             try:
-                async with self._option_catalog_reads:
+                async with self._option_catalog_reads, self._option_contract_detail_slots:
                     if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
                         return (), now_wire(), 0, 0, False
                     dispatched = perf_counter()
@@ -436,6 +440,10 @@ class IBOptionReads:
                           expiry_to=date.fromisoformat(request.expiry_to).isoformat())
         exact_expiry = not request.expirations_only and request.expiry_from == request.expiry_to
         unbounded = request.strike_min is None and request.strike_max is None and request.strike_center is None
+        centered = exact_expiry and request.strike_center is not None and request.strike_page is None
+        workbench_window = (centered and request.underlying in {'SPY', 'QQQ'} and request.limit == 40
+                            and request.right is None and request.strike_min is not None
+                            and request.strike_max is not None)
 
         async def read(ib, bound):
             if request.expiry_to < option_session_date(datetime.now(timezone.utc)):
@@ -451,15 +459,12 @@ class IBOptionReads:
                 check(page is not None and page[0] == query and timestamp(observed) < page[4], "Invalid or expired IB catalog cursor")
                 _, under_id, candidates, offset, _, unresolved = page
             else:
-                # Speculate only for a full exact expiry or the dense two-sided
-                # workbench window. Small/indexed requests keep their old cost.
-                centered = (exact_expiry and request.strike_center is not None and request.strike_page is None)
-                window = (centered and request.underlying in {'SPY', 'QQQ'} and request.limit == 40
-                          and request.right is None and request.strike_min is not None and request.strike_max is not None)
+                # IB has no cancellation for a dispatched contract-details
+                # request. Avoid a wildcard request for a bounded window:
+                # it can keep delaying specific strikes after its caller leaves.
                 native_expiry = request.expiry_from.replace('-', '')
-                deadline = asyncio.get_running_loop().time() + CENTERED_EXPIRY_LISTING_SECONDS
                 listing = (asyncio.create_task(self._option_expiry_listing(ib, bound, request.underlying, native_expiry))
-                           if exact_expiry and (unbounded or window) else None)
+                           if exact_expiry and unbounded else None)
                 try:
                     under_id, chain = await self._option_chain_parameters(ib, request.underlying)
                     first_date = max(request.expiry_from, option_session_date(timestamp(observed))).replace("-", "")
@@ -483,24 +488,10 @@ class IBOptionReads:
                     rights = (request.right,) if request.right else ("C", "P")
                     check(len(expiries) * len(strikes) * len(rights) <= 10000, "Narrow the IB contract query bounds")
                     candidates = [(expiry, strike, right) for expiry in expiries for strike in strikes for right in rights]
-                    if centered and min(len(candidates), request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES:
-                        if listing is None:
-                            listing = asyncio.create_task(self._option_expiry_listing(
-                                ib, bound, request.underlying, native_expiry))
-                        # Only fall back when *all* candidate identities fit
-                        # one bounded page. A truncated ladder is not a catalog.
-                        fallback = (len(candidates) <= min(request.limit, 40)
-                                    and request.strike_min is not None and request.strike_max is not None)
-                        try:
-                            async with asyncio.timeout_at(deadline if fallback else None):
-                                result = await listing
-                        except TimeoutError:
-                            if not fallback:
-                                raise
-                            LOG.info("IB slow expiry listing, checking exact contracts symbol=%s expiry=%s candidates=%d",
-                                     request.underlying, request.expiry_from, len(candidates))
-                        else:
-                            return self._listed_expiry_page(bound, request, under_id=under_id, listing=result)
+                    if (centered and min(len(candidates), request.limit) >= CENTERED_EXPIRY_BULK_MIN_CANDIDATES
+                            and not (workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES)):
+                        rows = await self._option_expiry_listing(ib, bound, request.underlying, native_expiry)
+                        return self._listed_expiry_page(bound, request, under_id=under_id, listing=rows)
                 finally:
                     if listing is not None and not listing.done():
                         listing.cancel()
@@ -518,9 +509,12 @@ class IBOptionReads:
             # Exact matches avoid IB's broad-query throttling. Bound in-flight
             # contract requests across pages on this adapter's connection.
             started = perf_counter()
+            fast_window = workbench_window and len(candidates) <= WORKBENCH_EXACT_CANDIDATES
             results = await asyncio.gather(*(self._catalog_details(
-                ib, key, foreground=request.strike_center is not None) for key in keys), return_exceptions=True)
-            LOG.debug("IB per-contract catalog symbol=%s expiry=%s candidates=%d elapsed_ms=%d",
+                ib, key, foreground=request.strike_center is not None, **({"workbench": True} if fast_window else {}))
+                for key in keys), return_exceptions=True)
+            log = LOG.info if fast_window else LOG.debug
+            log("IB per-contract catalog symbol=%s expiry=%s candidates=%d elapsed_ms=%d",
                       request.underlying, request.expiry_from, len(keys), round((perf_counter()-started)*1000))
             for key, details in zip(keys, results, strict=True):
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
@@ -592,7 +586,7 @@ class IBOptionReads:
                     resolved[cid] = QualificationResult(cid, 'UNSUPPORTED', None, None, ('CONTRACT_UNSUPPORTED',))
 
             async def underlying(symbol):
-                async with self._option_catalog_reads:
+                async with self._option_catalog_reads, self._option_contract_detail_slots:
                     return await self._underlying(ib, symbol)
 
             symbols = dict.fromkeys(item.key.underlying for item in pending)
