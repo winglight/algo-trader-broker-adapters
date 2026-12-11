@@ -1,7 +1,7 @@
-"""Fresh native contract sessions, with broker cutoffs kept explicitly unknown."""
+"""Fresh native option contract hours for the regular and supported early sessions."""
 
 import asyncio
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 from zoneinfo import ZoneInfo
@@ -9,11 +9,11 @@ from zoneinfo import ZoneInfo
 from algo_trader_broker_sdk.errors import BrokerContractError
 from algo_trader_broker_sdk.options import check, timestamp
 from algo_trader_broker_sdk.options_calendar import (
-    OptionCalendarQuery, OptionCalendar, OptionCalendarSource, OptionTradingSession,
+    OptionCalendarQuery, OptionCalendar, OptionCalendarSource, OptionEarlySession, OptionTradingSession,
 )
 
 from .options_reads import now_wire
-from .session_calendar import _local_boundary
+from .session_calendar import _local_boundary, parse_broker_session_windows
 
 SOURCE = "https://interactivebrokers.github.io/tws-api/classIBApi_1_1ContractDetails.html"
 NEW_YORK = ZoneInfo("America/New_York")
@@ -23,6 +23,42 @@ SESSION_ZONES = {
     "Canada/Eastern": ZoneInfo("Canada/Eastern"),
     "US/Central": CHICAGO, "America/Chicago": CHICAGO, "CST6CDT": CHICAGO,
 }
+# Match the equity-option early session supported by the workbench. Restrict
+# the broker's interval to the exchange matching hours, including the 09:25 break.
+# https://www.cboe.com/about/hours/us-options
+EARLY_START_DATE = date(2026, 10, 19)
+EARLY_SYMBOLS = {"QQQ", "SPY"}
+
+
+def early_session(detail, request, regular_open):
+    day = date.fromisoformat(request.trade_date)
+    contract = getattr(detail, "contract", None)
+    if (contract is None or len(request.bindings) != 1 or contract.symbol not in EARLY_SYMBOLS
+            or contract.exchange != "SMART" or day < EARLY_START_DATE):
+        return None
+    key = day.strftime("%Y%m%d")
+    rows = [row for row in detail.tradingHours.split(";") if row.startswith(key + ":")]
+    if not rows or key + ":CLOSED" in rows:
+        return None
+    try:
+        sessions = parse_broker_session_windows({"timeZoneId": detail.timeZoneId, "tradingHours": ";".join(rows)},
+                                                session="ETH", symbol=contract.symbol)
+    except BrokerContractError:
+        return None
+    open_at = datetime.combine(day, time(7, 30), NEW_YORK)
+    close_at = min(datetime.combine(day, time(9, 25), NEW_YORK), regular_open)
+    overlaps = []
+    for hours in sessions:
+        for interval in hours.get("matchingIntervals", [hours]):
+            start = max(open_at, datetime.fromisoformat(interval["startTime"]))
+            end = min(close_at, datetime.fromisoformat(interval.get("endTime", hours["sessionClose"])))
+            if start < end:
+                overlaps.append(OptionEarlySession(format_boundary(start), format_boundary(end)))
+    return overlaps[0] if len(overlaps) == 1 else None
+
+
+def format_boundary(value):
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def session(binding, detail, request):
@@ -49,13 +85,12 @@ def session(binding, detail, request):
     if any(value.astimezone(NEW_YORK).date().isoformat() != request.trade_date for value in boundaries):
         raise BrokerContractError("IB option session falls outside the requested New York date",
                                   details={"calendar_reason": "OPTION_CALENDAR_DATE_UNAVAILABLE"})
-    times = [value.isoformat().replace("+00:00", "Z") for value in boundaries]
-    # Native limit orders use outsideRth=False. Their effective entry/close
-    # window is this exact contract's RTH session, before the user's buffers.
+    times = [format_boundary(value) for value in boundaries]
+    # The regular session still determines the day's policy deadlines.
     # Exercise is a separate unsupported operation; no exercise cutoff is
     # invented or made a prerequisite for an ordinary open/close order.
     return OptionTradingSession(binding.canonical_id, request.trade_date, True, *times,
-        times[1], times[1], None, ())
+        times[1], times[1], None, (), early_session(detail, request, boundaries[0]))
 
 
 async def read_calendar(adapter, request):

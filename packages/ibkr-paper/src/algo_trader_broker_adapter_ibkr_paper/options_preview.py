@@ -116,7 +116,7 @@ async def preview_order(adapter, request):
                   and Decimal(str(native_order["totalQuantity"])) == request.groups
                   and Decimal(native_order["lmtPrice"]) == Decimal(str(order.lmtPrice))
                   and (native_order["orderType"], native_order["tif"], native_order["outsideRth"]) ==
-                      (order.orderType, order.tif, False)
+                      (order.orderType, order.tif, order.outsideRth)
                   and matches_open_close(native_order["openClose"], order.openClose)
                   and native_contract["secType"] == contract.secType,
                   "IB what-if response changed its account or order")

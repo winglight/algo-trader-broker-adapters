@@ -70,7 +70,8 @@ def build_order(request, contracts, account, client_id, order_id, shape, *, prev
     check(Decimal(str(native_price)) == price, "IB native double loses limit-price precision")
     order = Order(orderId=order_id, clientId=client_id, account=account, orderRef=request.client_order_id,
         action=action, totalQuantity=request.groups, orderType="LMT", lmtPrice=native_price, tif="DAY",
-        openClose="O" if request.legs[0].position_effect == "OPEN" else "C", outsideRth=False, transmit=True, whatIf=preview,
+        openClose="O" if request.legs[0].position_effect == "OPEN" else "C", outsideRth=bool(request.outside_rth),
+        transmit=True, whatIf=preview,
         smartComboRoutingParams=[], orderComboLegs=[])
     return contract, order
 
@@ -376,7 +377,7 @@ def acknowledgement(request, prepared_order, records):
               and Decimal(order["lmtPrice"]) == Decimal(str(prepared_order.lmtPrice))
               and order["action"] == prepared_order.action and matches_open_close(order["openClose"], prepared_order.openClose),
               "IB acknowledgement changed the prepared command")
-        check(order["orderType"] == "LMT" and order["tif"] == "DAY" and not order["outsideRth"],
+        check(order["orderType"] == "LMT" and order["tif"] == "DAY" and order["outsideRth"] is prepared_order.outsideRth,
               "IB acknowledgement changed its order policy")
         if len(request.legs) == 1:
             check(contract["secType"] == "OPT" and str(contract["conId"]) == request.legs[0].binding.broker_contract_id,

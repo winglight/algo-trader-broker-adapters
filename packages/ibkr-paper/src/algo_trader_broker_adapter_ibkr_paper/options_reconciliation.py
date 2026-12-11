@@ -27,7 +27,7 @@ def validate_order(original, row, account):
     check(order["action"] == ("BUY" if combo else original.legs[0].side)
           and Decimal(str(order["totalQuantity"])) == original.groups
           and Decimal(str(order["lmtPrice"])) == (price if combo else price.copy_abs())
-          and order["orderType"] == "LMT" and order["tif"] == "DAY" and not order["outsideRth"]
+          and order["orderType"] == "LMT" and order["tif"] == "DAY" and order["outsideRth"] is bool(original.outside_rth)
           and matches_open_close(order["openClose"], "O" if original.legs[0].position_effect == "OPEN" else "C"),
           "IB native order changed its retained quantity, limit or policy")
     check(contract["currency"] == "USD", "IB native order changed its currency")
