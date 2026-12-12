@@ -756,6 +756,10 @@ class IBOptionReads:
 
         async def read(ib, bound):
             contracts = self._option_bound_contracts(request, fresh=True)
+            if request.purpose == 'PROTECTION':
+                current_book = self._current_option_book(request, bound)
+                if current_book is not None:
+                    return current_book
             if open_interest_only:
                 return await read_snapshot(ib, request, contracts, timeout=1.35, open_interest_only=True)
             from .options_quote_references import with_references, start_reference_reads, cancel_reference_reads
@@ -811,9 +815,24 @@ class IBOptionReads:
         while len(books) > 512:
             books.popitem(last=False)
 
-    async def option_cached_executable_snapshot(self, request):
+    def _current_option_book(self, request, bound):
         from algo_trader_broker_sdk.options import OptionMarketSnapshot
 
+        if bound != self._option_account_binding:
+            return None
+        quotes = tuple(self._option_live_books.get(binding.canonical_id) for binding in request.bindings)
+        if not all(quote is not None and quote.quality == 'EXECUTABLE' for quote in quotes):
+            return None
+        now = datetime.now(timezone.utc)
+        clocks = [timestamp(quote.quote_at) for quote in quotes]
+        skew = (max(clocks) - min(clocks)) // timedelta(milliseconds=1)
+        if (not min(clocks) <= max(clocks) <= now
+                or now - min(clocks) >= timedelta(milliseconds=request.max_age_ms)
+                or skew > request.max_leg_skew_ms):
+            return None
+        return OptionMarketSnapshot(str(uuid4()), quotes, (), True, skew, now_wire())
+
+    async def option_cached_executable_snapshot(self, request):
         check(type(request) is SnapshotRequest and request.feed == FEED and request.purpose == 'PROTECTION',
               'The execution book cache requires a scoped executable quote request')
 
@@ -821,17 +840,7 @@ class IBOptionReads:
             if bound != self._option_account_binding:
                 return None
             self._option_bound_contracts(request, fresh=True)
-            quotes = tuple(self._option_live_books.get(binding.canonical_id) for binding in request.bindings)
-            if not all(quote is not None and quote.quality == 'EXECUTABLE' for quote in quotes):
-                return None
-            now = datetime.now(timezone.utc)
-            clocks = [timestamp(quote.quote_at) for quote in quotes]
-            skew = (max(clocks) - min(clocks)) // timedelta(milliseconds=1)
-            if (not min(clocks) <= max(clocks) <= now
-                    or now - min(clocks) >= timedelta(milliseconds=request.max_age_ms)
-                    or skew > request.max_leg_skew_ms):
-                return None
-            return OptionMarketSnapshot(str(uuid4()), quotes, (), True, skew, now_wire())
+            return self._current_option_book(request, bound)
 
         return await self._option_read(request, read)
 

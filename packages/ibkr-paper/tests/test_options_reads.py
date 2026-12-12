@@ -175,6 +175,9 @@ async def test_option_execution_book_cache_requires_fresh_executable_quote_on_bo
     assert await adapter.option_cached_executable_snapshot(request) is None
     adapter._remember_option_book(bound,quote)
     assert (await adapter.option_cached_executable_snapshot(request)).quotes == (quote,)
+    # Ordinary protection snapshots use the identical subscribed native book.
+    # This fixture provides no broker snapshot port, so a new read would fail.
+    assert (await adapter.option_snapshot(request)).quotes == (quote,)
     adapter._remember_option_book(bound,replace(quote,quality='RESEARCH_ONLY'))
     assert await adapter.option_cached_executable_snapshot(request) is None
     adapter._remember_option_book(bound,quote)
