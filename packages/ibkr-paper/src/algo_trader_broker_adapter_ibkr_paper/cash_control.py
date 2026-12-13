@@ -9,7 +9,7 @@ from algo_trader_broker_sdk import SubmissionGate, BrokerContractError
 from algo_trader_broker_sdk.cash_control import CashOrderQuery, CashOrderState, CashOrderEvidence
 from algo_trader_broker_sdk.options import check
 
-from .options_account_native import completed_orders, completion_status, open_orders, positions, raw_bytes
+from .options_account_native import completed_orders, completion_status, open_orders, raw_bytes
 from .options_orders import transport_ready
 from .options_reads import native_decimal, now_wire
 
@@ -28,16 +28,22 @@ async def validate_close(ib, contract, order):
     check(exact.secType == "STK" and exact.symbol == contract.symbol and exact.currency == contract.currency
           and exact.conId > 0 and (not contract.conId or exact.conId == contract.conId),
           "Cash close changed its qualified asset")
-    snapshot = await positions(ib, order.account, timeout=15)
-    matches = [row for row in snapshot["positions"] if row["contract"]["conId"] == exact.conId]
+    check_close_inventory(ib, exact, order)
+    contract.conId = exact.conId
+    return exact
+
+
+def check_close_inventory(ib, exact, order):
+    """Use the current connection's original position updates for a reduction."""
+    matches = [item for item in ib.positions(order.account)
+        if item.account == order.account and item.contract.conId == exact.conId]
     quantity = Decimal(str(order.totalQuantity))
-    native = Decimal(matches[0]['quantity']) if len(matches) == 1 else Decimal(0)
-    check(len(matches) == 1 and matches[0]["contract"]["secType"] == "STK"
-          and matches[0]["contract"]["symbol"] == exact.symbol and matches[0]["contract"]["currency"] == "USD"
-          and quantity.is_finite() and order.action in {'BUY', 'SELL'}
+    native = Decimal(str(matches[0].position)) if len(matches) == 1 else Decimal(0)
+    check(len(matches) == 1 and matches[0].contract.secType == "STK"
+          and matches[0].contract.symbol == exact.symbol and matches[0].contract.currency == "USD"
+          and quantity.is_finite() and native.is_finite() and order.action in {'BUY', 'SELL'}
           and ((order.action == 'SELL' and native > 0) or (order.action == 'BUY' and native < 0))
           and 0 < quantity <= abs(native), "Cash close exceeds the native position in its reducing direction")
-    contract.conId = exact.conId
 
 
 async def native_read(adapter, ib, bound, request):

@@ -5,10 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ib_async import IB, Option, Order, OrderState
+from ib_async import IB, ContractDetails, Option, Order, OrderState, Stock
 
 from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient, IBOrderError
+from algo_trader_broker_adapter_ibkr_paper.cash_control import validate_close
 from algo_trader_broker_adapter_ibkr_paper.options_events import IBOptionEventStream
 from algo_trader_broker_sdk import BrokerContractError, SubmissionGate
 from algo_trader_broker_sdk.options import (
@@ -126,3 +127,19 @@ async def test_option_cancel_uses_only_current_pushed_order(monkeypatch, termina
         snapshot.assert_not_called()
     finally:
         callbacks.close()
+
+
+@pytest.mark.asyncio
+async def test_cash_close_uses_held_native_position_updates(monkeypatch):
+    ib = IB()
+    contract = Stock('QQQ', 'SMART', 'USD', conId=101)
+    order = Order(account='DU-FIXTURE', action='SELL', totalQuantity=2)
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', AsyncMock(return_value=[ContractDetails(contract=contract)]))
+    position_read = Mock(side_effect=AssertionError('Cash close may not download positions'))
+    monkeypatch.setattr(ib.client, 'reqPositionsMulti', position_read)
+    ib.wrapper.position(order.account, contract, 2, 400)
+    assert await validate_close(ib, contract, order) == contract
+    ib.wrapper.position(order.account, contract, 1, 400)
+    with pytest.raises(BrokerContractError, match='exceeds the native position'):
+        await validate_close(ib, contract, order)
+    position_read.assert_not_called()

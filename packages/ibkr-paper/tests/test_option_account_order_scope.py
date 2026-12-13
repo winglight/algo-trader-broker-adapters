@@ -134,8 +134,9 @@ async def test_qualified_nonoption_bag_is_outside_option_ownership_and_metadata_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_option_bag", [False, True])
-@pytest.mark.parametrize("history_failure", [None, "cancelled", "timeout"])
-async def test_account_snapshot_keeps_all_raw_orders_and_collects_funds_after_bag_classification(monkeypatch, with_option_bag, history_failure):
+async def test_account_snapshot_keeps_current_inventory_without_downloading_history(monkeypatch, with_option_bag):
+    from algo_trader_broker_adapter_ibkr_paper import options_account_native
+
     future_stop = order("FUT", perm_id=19200, status="PreSubmitted")
     future_stop["contract"].update(symbol="MNQ", localSymbol="MNQZ6", lastTradeDateOrContractMonth="20261218")
     future_stop["order"].update(orderId=900, parentId=899, action="BUY", totalQuantity=1,
@@ -166,22 +167,17 @@ async def test_account_snapshot_keeps_all_raw_orders_and_collects_funds_after_ba
     monkeypatch.setattr(options_account,"positions",AsyncMock(return_value=dict(source="IB_POSITION_MULTI",
         positions=[], started_at=now(), completed_at=now())))
     monkeypatch.setattr(options_account,"open_orders",AsyncMock(return_value=working))
-    monkeypatch.setattr(options_account,"completed_orders",AsyncMock(return_value=dict(orders=[])))
-    if history_failure:
-        from algo_trader_broker_adapter_ibkr_paper.options_account_native import CompletedOrderHistoryUnavailable
-        failure = CompletedOrderHistoryUnavailable('Startup download cancelled') if history_failure == 'cancelled' else asyncio.TimeoutError()
-        monkeypatch.setattr(options_account, "completed_orders", AsyncMock(side_effect=failure))
-    executions = dict(source="IB_EXECUTIONS", executions=[])
-    monkeypatch.setattr(options_account,"executions",AsyncMock(return_value=executions))
+    completed = AsyncMock(side_effect=AssertionError('Account reads may not fetch completed orders'))
+    executions = AsyncMock(side_effect=AssertionError('Account reads may not fetch executions'))
+    monkeypatch.setattr(options_account_native, 'completed_orders', completed)
+    monkeypatch.setattr(options_account_native, 'executions', executions)
     monkeypatch.setattr(options_account,"account_values",values)
     async def retain_raw(raw):
         ref=sha256(raw).hexdigest()
         archived[ref]=json.loads(raw)
-        if archived[ref] == executions:
-            calls.append("archive-executions")
         return ref
     state = await options_account.account_state(adapter, bound.scope, retain_evidence=retain_raw)
-    assert calls == (["bag-leg", "bag-leg"] if with_option_bag else []) + ["archive-executions", "funds"]
+    assert calls == (["bag-leg", "bag-leg"] if with_option_bag else []) + ["funds"]
     assert [(ref.broker_order_session_key,ref.broker_order_id) for ref in state.open_order_refs] == ([("IBKR_PERM_ID","19002")] if with_option_bag else [])
     assert "NATIVE_ORDER_PERM_ID_PENDING" not in state.quality_reasons
     assert (state.cash_available,state.option_buying_power) == ("9000","8000")
@@ -191,13 +187,9 @@ async def test_account_snapshot_keeps_all_raw_orders_and_collects_funds_after_ba
     assert len(raw["open_order_asset_evidence_refs"]) == (2 if with_option_bag else 0)
     assert state.orders_complete
     assert not state.executions_complete and not state.lifecycle_complete and not state.fees_complete
-    if history_failure:
-        assert raw['completed_orders'] is None
-        assert 'IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE' in state.advisory_quality_reasons
-        assert any(value.get('source') == 'IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE' for value in archived.values())
-        assert state.cash_executions == ()
-    else:
-        assert raw['completed_orders'] == {'orders': []}
+    assert 'completed_orders' not in raw and 'executions' not in raw and not state.cash_executions
+    completed.assert_not_called()
+    executions.assert_not_called()
 
     # The typed Account boundary must still reject the real unowned option BAG.
     from ati_shared_sdk.common.options.account_evidence import OrdersOwnershipEvidence, reconcile_account

@@ -1,4 +1,4 @@
-"""IB account evidence for the shared Account projection and reconciliation."""
+"""IB balances and current inventory for the shared Account projection."""
 
 import asyncio
 from collections.abc import Mapping
@@ -16,8 +16,7 @@ from algo_trader_broker_sdk.options_account import (
     OptionAccountState, UnresolvedOptionPosition,
 )
 
-from .options_account_native import (CompletedOrderHistoryUnavailable, account_values, open_orders,
-    completed_orders, executions, positions, raw_bytes, raw_value)
+from .options_account_native import account_values, open_orders, positions, raw_bytes, raw_value
 from .options_reads import contract_from_details, native_decimal, now_wire
 
 
@@ -223,10 +222,8 @@ async def account_display(adapter, request):
 
 async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None):
     async def capture(ib, bound):
-        # Current trading uses TWS positions/orders/executions and the durable
-        # callback ledger. Do not read or download Flex here, even if retained.
-        # Historical import remains a separate explicit reporting operation.
-        history_reasons = []
+        # The Runner and Orders callback ledgers own executions and fees.
+        # A fresh balance or inventory read must not download trade history.
         async def retain(value):
             raw = raw_bytes(value)
             digest = sha256(raw).hexdigest()
@@ -236,32 +233,11 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             return digest
 
         async with adapter._option_account_read_lock:
-            # The unnumbered open and completed orders streams have distinct
-            # end callbacks. Executions have their own request ID. Keep the
-            # connection lock until each download has ended or timed out.
-            working, completed, fills = await asyncio.gather(
-                open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
-                completed_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
-                executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
-                return_exceptions=True)
-            for source in (working, fills):
-                if isinstance(source, BaseException):
-                    raise source
-            if isinstance(completed, (CompletedOrderHistoryUnavailable, asyncio.TimeoutError)):
-                # Completed orders only enrich historical cash proofs. Current
-                # option positions, working orders and funds have independent
-                # native reads below. Missing history is never an empty page.
-                completed = None
-                history_reasons.append("IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE")
-                await retain(dict(source="IB_COMPLETED_ORDER_HISTORY_UNAVAILABLE", observed_at=now_wire()))
-            elif isinstance(completed, BaseException):
-                raise completed
+            working = await open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
             from .options_account_orders import option_working_orders
             option_orders, order_reasons, order_asset_refs = await option_working_orders(
                 adapter, ib, bound, working, retain=retain)
-            from .cash_account import collect
-            cash = await collect(bound.native_account_ref, working, completed, fills, retain=retain)
-            # Archive historical cash evidence before starting the freshness clock.
+            await retain(working)
             # Funds and positions use independent request IDs and callbacks.
             # Join both even on failure and retain their original source times.
             sources = await asyncio.gather(
@@ -355,7 +331,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
                                       native_client_id=getattr(getattr(ib, 'client', None), 'clientId', None),
                                       native_connected_at=raw_value(getattr(adapter, '_option_connection', None)),
                                       open_order_asset_evidence_refs=order_asset_refs,
-                                      cost_evidence_refs=cost_refs, completed_orders=completed, executions=fills,
+                                      cost_evidence_refs=cost_refs,
                                       lifecycle_refs=[], lifecycle_unresolved=[]))
         return OptionAccountState(bound.scope, str(uuid4()), values["started_at"], now_wire(), "USD",
             read_money("NetLiquidation"), read_money("TotalCashValue"), read_money("AvailableFunds", required=False),
@@ -364,9 +340,9 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             # lifecycle flags still describe historical coverage, not whether
             # current Orders-owned fills and positions reconcile.
             checkpoint, tuple(exact), tuple(unresolved), tuple(refs), (), True, True, False, False,
-            tuple(sorted(set(reasons))), cash_executions=cash, stock_inventory=stock_inventory,
-            advisory_quality_reasons=tuple(history_reasons +
-                (["IB_POSITION_COST_UNIT_UNVERIFIED"] if any(item.raw_cost_unit == "UNKNOWN" for item in exact) else [])) or None)
+            tuple(sorted(set(reasons))), stock_inventory=stock_inventory,
+            advisory_quality_reasons=("IB_POSITION_COST_UNIT_UNVERIFIED",)
+                if any(item.raw_cost_unit == "UNKNOWN" for item in exact) else None)
     async def read(ib,bound):
         return await fresh_account_capture(capture,ib,bound)
     return await adapter._option_read(request, read)

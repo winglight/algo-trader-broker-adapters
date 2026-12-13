@@ -460,25 +460,10 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         monkeypatch.setattr(ib.client, "reqPositionsMulti", positions)
         monkeypatch.setattr(ib.client, "cancelPositionsMulti", canceled_positions.append)
         monkeypatch.setattr(ib.client, "reqAllOpenOrders", orders)
-        # Native cash evidence shares the existing account walkthrough. Keep
-        # both IB correction versions in the download; only .02 is current.
-        cash_contract = Stock("SPY", "SMART", "USD", conId=100)
-        cash_order = Order(permId=20980, orderRef="fixture-cash-entry", account="DU-OPTIONS-FIXTURE",
-            action="BUY", orderType="LMT", totalQuantity=1, lmtPrice=20, tif="DAY", filledQuantity=1)
-        def cash_completed(api_only):
-            assert api_only is False
-            ib.wrapper.completedOrder(cash_contract, cash_order, OrderState(status="Filled"))
-            ib.wrapper.completedOrdersEnd()
-        def cash_executions(req_id, query):
-            from ib_async import Execution
-            assert query.acctCode == cash_order.account
-            for revision, price in (("01", 20.0), ("02", 19.5)):
-                ib.wrapper.execDetails(req_id, cash_contract, Execution(execId="0001.fixture.980." + revision,
-                    time=datetime.now(timezone.utc), acctNumber=cash_order.account, side="BOT", shares=1.0,
-                    price=price, permId=cash_order.permId, orderRef=cash_order.orderRef))
-            ib.wrapper.execDetailsEnd(req_id)
-        monkeypatch.setattr(ib.client, "reqCompletedOrders", cash_completed)
-        monkeypatch.setattr(ib.client, "reqExecutions", cash_executions)
+        def unexpected_trade_history(*_):
+            pytest.fail('Financial snapshot must not download trade results')
+        monkeypatch.setattr(ib.client, "reqCompletedOrders", unexpected_trade_history)
+        monkeypatch.setattr(ib.client, "reqExecutions", unexpected_trade_history)
         permissions = await adapter.option_account_permissions(scope)
         assert permissions.approval_status == "UNKNOWN" and permissions.permitted_structures == ()
         assert permissions.approval_authority == permissions.trading_authority == "ORDER_VALIDATION"
@@ -561,7 +546,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
                  fee.effective_at, fee.broker_execution_id) for fee in report_fees] == [
             ("IB_FLEX_ACCOUNT_FEE", "31001", "0.12", "2026-10-07", None, None),
             ("IB_FLEX_ACCOUNT_FEE", "31002", "-0.02", "2026-10-07", None, None)]
-        assert not state.fees_complete and "IB_COMMISSION_RECONCILIATION_REQUIRED" in state.fee_quality_reasons
+        assert not state.fees_complete
         assert all(fee.raw_ref in retained for fee in report_fees)
         lifecycle = page.events[0]
         assert (lifecycle.kind, lifecycle.signed_option_contracts_delta, lifecycle.delivered_shares,
@@ -605,12 +590,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert state.orders_complete and not state.executions_complete and not state.lifecycle_complete
         assert [(r.broker_order_session_key, r.broker_order_id) for r in state.open_order_refs] == [("IBKR_PERM_ID", "19001")]
         assert state.source_checkpoint in retained
-        assert len(state.cash_executions) == 1
-        booked = state.cash_executions[0]
-        assert (booked.execution_id, booked.price, booked.broker_order_id, booked.instrument_id) == (
-            "0001.fixture.980.02", "19.5", "IBKR_PERM_ID:20980", "IBKR:100")
-        assert booked.activity_ref in retained and booked.order_ref in retained
-        assert booked.effective_at <= state.observed_at
+        assert not state.cash_executions
         assert option_from_payload(type(state), dataclass_to_payload(state)) == state
         assert len(canceled_accounts) == 2 and len(canceled_positions) == 1
         assert not requests(ib.wrapper)
@@ -1138,6 +1118,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 ib.wrapper.positionMulti(req_id, account, model, native_orders[990][0], position[0], 20.0)
                 ib.wrapper.positionMultiEnd(req_id)
             monkeypatch.setattr(ib.client, "reqPositionsMulti", cash_positions)
+            ib.wrapper.position("DU-OPTIONS-FIXTURE", native_orders[990][0], 1, 20.0)
             async def cash_authority():
                 stored.append(b"explicit-fixture-cash-authority")
             close_gate = SubmissionGate(cash_authority, lambda: None)
@@ -1157,9 +1138,9 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 archive[ref] = raw
                 return ref
             booked = await adapter.option_account_state(scope, retain_lifecycle=archive_cash)
-            assert len(booked.cash_executions) == 1 and booked.cash_executions[0].side == "SELL"
-            assert booked.cash_executions[0].broker_order_id == "IBKR_PERM_ID:" + str(closing[1].permId)
+            assert not booked.cash_executions
             position[0] = 0
+            ib.wrapper.position("DU-OPTIONS-FIXTURE", native_orders[990][0], 0, 20.0)
             denied = SubmissionGate(cash_authority, lambda: None)
             with pytest.raises(BrokerContractError, match="exceeds the native position in its reducing direction"):
                 await adapter.place_stock_order_guarded(close, denied)
