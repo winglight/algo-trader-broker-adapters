@@ -1,4 +1,4 @@
-"""Request-scoped IB account observations, without cached account fallbacks."""
+"""Original IB callbacks and scoped funds observations."""
 
 import asyncio
 from contextlib import contextmanager
@@ -6,18 +6,12 @@ from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 from datetime import datetime, timezone
 import json
-from hashlib import sha256
 
-from algo_trader_broker_sdk import BrokerConnectionError
 from algo_trader_broker_sdk.options import check
 from ib_async import OrderStatus
 
-from .native_requests import complete_legacy_position_request, finish_request, request_future, start_request
+from .native_requests import finish_request, start_request
 from .options_reads import now_wire
-
-
-class CompletedOrderHistoryUnavailable(BrokerConnectionError):
-    """A shared historical download was cancelled, not the calling task."""
 
 
 def completion_status(state):
@@ -27,18 +21,6 @@ def completion_status(state):
     if not completed or normalize is None:
         return status
     return normalize(completed) or normalize(status) or completed
-
-
-async def wait_completed_orders(future, *, timeout):
-    try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout)
-    except asyncio.CancelledError as exc:
-        # connectAsync can time out its startup download and leave a cancelled
-        # Future registered until the native end marker. Do not cancel this
-        # HTTP request, erase the pending stream, or invent a completed page.
-        if asyncio.current_task().cancelling():
-            raise
-        raise CompletedOrderHistoryUnavailable("IB completed-order history download was cancelled") from exc
 
 
 def raw_value(value):
@@ -84,6 +66,45 @@ def observe_callbacks(wrapper, observers):
                 setattr(wrapper, name, original)
             else:
                 delattr(wrapper, name)
+
+
+class PositionSubscription:
+    """Keep the original receive clocks of the subscription owned by IB login."""
+
+    def __init__(self, ib):
+        self.rows = {}
+        self.ready_at = None
+        self.failed = False
+        ib.positionEvent += self.observe
+
+    def observe(self, position):
+        try:
+            key = (position.account, position.contract.conId)
+            if position.position == 0:
+                self.rows.pop(key, None)
+            elif key not in self.rows and len(self.rows) >= 10000:
+                self.failed = True
+            else:
+                self.rows[key] = dict(contract=raw_value(position.contract), quantity=str(position.position),
+                                      average_cost=str(position.avgCost), received_at=now_wire())
+        except (AttributeError, ValueError, TypeError):
+            self.failed = True
+
+    def ready(self):
+        self.ready_at = now_wire()
+
+    def snapshot(self, account):
+        available = self.ready_at is not None and not self.failed
+        return dict(source="IB_POSITION_SUBSCRIPTION", account=account, ready_at=self.ready_at,
+                    completed_at=now_wire(), complete=available,
+                    positions=[row for (owner, _), row in self.rows.items() if owner == account])
+
+
+def working_callbacks(ib, account):
+    return dict(source="IB_WORKING_ORDER_CALLBACKS", account=account, orders=[
+        dict(order_id=trade.order.orderId, contract=raw_value(trade.contract), order=raw_value(trade.order),
+             state=raw_value(trade.orderStatus)) for trade in ib.openTrades()
+        if trade.order.account == account and not trade.order.whatIf])
 
 
 async def account_values(ib, account, *, timeout):
@@ -164,150 +185,4 @@ async def base_currency_summary(ib, account, *, timeout):
         try:
             ib.client.cancelAccountSummary(req_id)
         finally:
-            finish_request(ib.wrapper, req_id)
-
-
-async def positions(ib, account, *, timeout):
-    req_id = ib.client.getReqId()
-    rows, errors = {}, []
-    started = now_wire()
-    future = start_request(ib.wrapper, req_id)
-
-    def position(received_id, received_account, model, contract, quantity, average_cost):
-        if received_id != req_id:
-            return
-        if received_account != account or model != "":
-            errors.append("IB position callback changed account/model")
-            return
-        key = contract.conId if contract.conId > 0 else sha256(raw_bytes(contract)).hexdigest()
-        if len(rows) >= 10000 and key not in rows:
-            errors.append("IB position callback exceeded bound")
-            return
-        rows[key] = dict(contract=raw_value(contract), quantity=str(quantity),
-                                   average_cost=str(average_cost), received_at=now_wire())
-
-    def end(received_id):
-        if received_id == req_id:
-            complete_legacy_position_request(ib.wrapper, req_id)
-
-    def error(received_id, code, message, *args):
-        if received_id == req_id:
-            errors.append(f"IB position request failed: {code}")
-
-    ib.errorEvent += error
-    try:
-        with observe_callbacks(ib.wrapper, {"positionMulti": position, "positionMultiEnd": end}):
-            ib.client.reqPositionsMulti(req_id, account, "")
-            await asyncio.wait_for(future, timeout)
-            check(not errors, errors[0] if errors else "Invalid position callback")
-            return dict(source="IB_POSITION_MULTI", account=account, request_id=req_id,
-                        started_at=started, completed_at=now_wire(), positions=list(rows.values()))
-    finally:
-        ib.errorEvent -= error
-        try:
-            ib.client.cancelPositionsMulti(req_id)
-        finally:
-            finish_request(ib.wrapper, req_id)
-
-
-async def open_orders(ib, account, *, timeout):
-    # IB's open-order download has no request ID. Never replace an in-flight
-    # legacy reader's shared future or treat its response as our own snapshot.
-    check(request_future(ib.wrapper, "openOrders") is None, "IB open-order download already in progress")
-    rows, errors = {}, []
-    started = now_wire()
-
-    def order(order_id, contract, native_order, order_state):
-        if native_order.whatIf:
-            return
-        if not native_order.account:
-            errors.append("IB open order has no account")
-            return
-        if native_order.account != account:
-            return
-        key = (native_order.clientId, order_id, native_order.permId)
-        if len(rows) >= 10000 and key not in rows:
-            errors.append("IB open-order download exceeded bound")
-            return
-        rows[key] = dict(order_id=order_id, contract=raw_value(contract), order=raw_value(native_order),
-                         state=raw_value(order_state), received_at=now_wire())
-
-    with observe_callbacks(ib.wrapper, {"openOrder": order}):
-        future = ib.reqAllOpenOrdersAsync()
-        try:
-            # Protobuf downloads have no request ID. Leave a timed-out answer
-            # attached to its own native future until OpenOrdersEnd, so the
-            # next observer cannot collect rows from the previous download.
-            waiter = asyncio.shield(future) if hasattr(ib.wrapper, "requests") else future
-            await asyncio.wait_for(waiter, timeout)
-            check(not errors, errors[0] if errors else "Invalid order callback")
-            return dict(source="IB_ALL_OPEN_ORDERS", account=account, started_at=started,
-                        completed_at=now_wire(), orders=list(rows.values()))
-        finally:
-            # Do not cancel orders or another consumer's replaced future.
-            if request_future(ib.wrapper, "openOrders") is future:
-                finish_request(ib.wrapper, "openOrders")
-
-
-async def completed_orders(ib, account, *, timeout):
-    # Drain the ordinary order collector's unnumbered download before our
-    # full-window capture. Joining mid-flight would omit earlier callbacks.
-    pending=request_future(ib.wrapper, 'completedOrders')
-    if pending is not None:
-        before=asyncio.get_running_loop().time()
-        await wait_completed_orders(pending,timeout=timeout)
-        timeout-=asyncio.get_running_loop().time()-before
-    check(timeout>0 and request_future(ib.wrapper, "completedOrders") is None,
-          'IB completed-order download remains in progress')
-    rows, errors = [], []
-    started = now_wire()
-    def order(contract, native_order, state):
-        if native_order.account != account:
-            return
-        if len(rows) >= 10000:
-            errors.append("IB completed-order download exceeded bound")
-            return
-        rows.append(dict(order_id=native_order.orderId, contract=raw_value(contract), order=raw_value(native_order),
-                         state=raw_value(state), received_at=now_wire()))
-    with observe_callbacks(ib.wrapper, {"completedOrder": order}):
-        # Include manual orders in the broker's available completed-order window.
-        future = ib.reqCompletedOrdersAsync(False)
-        # This unnumbered request has no cancel operation. Its actual native
-        # end callback owns cleanup, including after a waiter times out. An
-        # early local _endReq would let the next capture mix two downloads.
-        await wait_completed_orders(future, timeout=timeout)
-        check(not errors, errors[0] if errors else "Invalid completed orders")
-        return dict(source="IB_COMPLETED_ORDERS", account=account, started_at=started,
-                    completed_at=now_wire(), orders=rows)
-
-
-async def executions(ib, account, *, timeout):
-    from ib_async import ExecutionFilter
-    req_id = ib.client.getReqId()
-    rows, errors = [], []
-    started = now_wire()
-    future = start_request(ib.wrapper, req_id)
-    def execution(received_id, contract, native):
-        if received_id != req_id:
-            return
-        if native.acctNumber != account or len(rows) >= 10000:
-            errors.append("IB execution query changed account or exceeded bound")
-            return
-        rows.append(dict(contract=raw_value(contract), execution=raw_value(native), received_at=now_wire()))
-    def error(received_id, code, message, *args):
-        if received_id == req_id:
-            errors.append(f"IB execution request failed: {code}")
-    ib.errorEvent += error
-    try:
-        with observe_callbacks(ib.wrapper, {"execDetails": execution}):
-            # Empty time requests the available overlap window. IB Gateway's
-            # midnight limit does not establish historical completeness.
-            ib.client.reqExecutions(req_id, ExecutionFilter(acctCode=account))
-            await asyncio.wait_for(future, timeout)
-            check(not errors, errors[0] if errors else "Invalid execution callback")
-            return dict(source="IB_EXECUTIONS", account=account, request_id=req_id, started_at=started,
-                        completed_at=now_wire(), executions=rows)
-    finally:
-        ib.errorEvent -= error
-        if request_future(ib.wrapper, req_id) is future:
             finish_request(ib.wrapper, req_id)

@@ -57,32 +57,26 @@ def test_native_account_pnl_publishes_total_and_realized_samples_independently()
 
 
 @pytest.mark.asyncio
-async def test_position_end_drains_cancelled_read_before_starting_a_fresh_native_snapshot():
+async def test_position_reads_need_the_subscription_end_and_never_download_positions():
+    from algo_trader_broker_adapter_ibkr_paper.client import IBConnectionError
+    from algo_trader_broker_adapter_ibkr_paper.options_account_native import PositionSubscription
+
     ib = native()
     ib.isConnected = lambda: True
     ib.client.reqPositions = Mock()
     client = client_for(ib)
     client._ib = ib
-    first = asyncio.create_task(client.get_positions())
-    await asyncio.sleep(0)
-    ib.client.reqPositions.assert_called_once()
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-
-    second = asyncio.create_task(client.get_positions())
-    await asyncio.sleep(0)
-    ib.client.reqPositions.assert_called_once()
+    client._connected.set()
+    ib.ati_positions = PositionSubscription(ib)
+    with pytest.raises(IBConnectionError, match="initial end marker"):
+        await client.get_positions()
     contract = Future("MNQ", "202612", "CME", conId=42)
     ib.wrapper.position("fixture-a", contract, -1, 100)
-    ib.wrapper.positionEnd()
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert ib.client.reqPositions.call_count == 2
-    assert not second.done()
+    ib.ati_positions.ready()
+    assert (await client.get_positions())[0].position == -1
     ib.wrapper.position("fixture-a", contract, -2, 100)
-    ib.wrapper.positionEnd()
-    assert (await second)[0].position == -2
+    assert (await client.get_positions())[0].position == -2
+    ib.client.reqPositions.assert_not_called()
 
 
 @pytest.mark.asyncio

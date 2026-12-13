@@ -98,8 +98,9 @@ class IBOptionEventStream:
             raw = raw_bytes(dict(kind=kind, native_account_ref=self.bound.native_account_ref,
                                  observed_at=now_wire(), **native))
             if kind in {'openOrder', 'completedOrder', 'orderStatus'}:
-                perm_id = native['order'].get('permId')
-                if type(perm_id) is int and perm_id > 0:
+                order = native.get('order')
+                perm_id = order.get('permId') if isinstance(order, dict) else None
+                if type(perm_id) is int and perm_id > 0 and 'contract' in native:
                     self.orders[str(perm_id)] = raw
                     self.orders.move_to_end(str(perm_id))
                     if len(self.orders) > 2048:

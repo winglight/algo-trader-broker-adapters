@@ -21,8 +21,6 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, T
 
 from concurrent.futures import ThreadPoolExecutor
 from ib_async import IB, StartupFetch
-from ib_async.objects import ExecutionFilter
-from .native_requests import finish_request, request_future
 from .early_orders import (
     explicit_early_fields,
     install_explicit_order_encoding,
@@ -295,11 +293,8 @@ class IBAsyncClient:
         )
         self._executor_loop: asyncio.AbstractEventLoop | None = None
         self._connect_lock = asyncio.Lock()
-        self._positions_lock = asyncio.Lock()
-        self._open_orders_lock = asyncio.Lock()
         self._cancel_session: IB | None = None
         self._cancel_sent: set[int] = set()
-        self._positions_request: tuple[IB, asyncio.Future] | None = None
         self._connected = asyncio.Event()
         self._client_id = settings.client_id
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
@@ -604,14 +599,21 @@ class IBAsyncClient:
                             startup['fetchFields'] = ~(
                                 StartupFetch.ORDERS_OPEN | StartupFetch.ORDERS_COMPLETE | StartupFetch.EXECUTIONS
                             )
-                        await ib.connectAsync(
-                            host,
-                            self._settings.port,
-                            clientId=client_id,
-                            timeout=self._settings.connect_timeout,
-                            readonly=self._settings.read_only,
-                            **startup,
-                        )
+                        from contextlib import nullcontext
+                        from .options_account_native import PositionSubscription, observe_callbacks
+                        position_end = nullcontext()
+                        if isinstance(ib, IB):
+                            ib.ati_positions = PositionSubscription(ib)
+                            position_end = observe_callbacks(ib.wrapper, {"positionEnd": ib.ati_positions.ready})
+                        with position_end:
+                            await ib.connectAsync(
+                                host,
+                                self._settings.port,
+                                clientId=client_id,
+                                timeout=self._settings.connect_timeout,
+                                readonly=self._settings.read_only,
+                                **startup,
+                            )
                     except Exception as exc:  # pragma: no cover - network failure
                         last_exc = exc
                         if error_handler is not None and error_event is not None:
@@ -1538,27 +1540,15 @@ class IBAsyncClient:
         return await self._run_with_ib_async(fetch)
 
     async def get_positions(self) -> list[PositionItem]:
-        """Retrieve open positions for the connected account."""
+        """Project the position subscription cache for this IB session."""
 
         async def fetch(ib: IB) -> list[PositionItem]:
-            # IB correlates all position replies with one fixed key. Starting
-            # another read before positionEnd would overwrite the first future.
-            async with self._positions_lock:
-                previous = self._positions_request
-                if previous is not None and previous[0] is ib and not previous[1].done():
-                    await asyncio.shield(previous[1])
-                if self._ib is not ib or not ib.isConnected():
-                    raise ConnectionError("IB session changed before position read")
-                pending = asyncio.ensure_future(ib.reqPositionsAsync())
-                pending.add_done_callback(lambda future: None if future.cancelled() else future.exception())
-                self._positions_request = (ib, pending)
-                # A cancelled HTTP/writer caller does not cancel the native
-                # request; its positionEnd must drain before another read.
-                try:
-                    positions = await asyncio.shield(pending)
-                finally:
-                    if pending.done():
-                        self._positions_request = None
+            if self._ib is not ib or not ib.isConnected():
+                raise ConnectionError("IB session changed before reading positions")
+            inventory = getattr(ib, "ati_positions", None)
+            if inventory is not None and (inventory.ready_at is None or inventory.failed):
+                raise IBConnectionError("IB position subscription has no initial end marker")
+            positions = ib.positions()
             result: list[PositionItem] = []
             for pos in positions:
                 contract = getattr(pos, "contract", None)
@@ -1580,7 +1570,7 @@ class IBAsyncClient:
             self._dispatch_position_snapshot(result)
             return result
 
-        return await self._run_with_ib_async(fetch)
+        return await self._read_connected_session(fetch)
 
     async def place_stock_order(self, request: StockOrderRequest, *, submission_gate=None) -> OrderResult:
         """Submit an order for a stock contract."""
@@ -1672,145 +1662,37 @@ class IBAsyncClient:
 
         await self._run_with_ib_async(cancel)
 
-    async def _read_all_open_orders(self) -> list[Any]:
-        """Require a completed download, including orders from other clients."""
-        async def read(ib: IB) -> list[Any]:
-            if request_future(ib.wrapper, "openOrders") is not None:
-                raise IBConnectionError("Native open-order download already in progress")
-            request = ib.reqAllOpenOrdersAsync()
-            try:
-                waiter = asyncio.shield(request) if hasattr(ib.wrapper, "requests") else request
-                trades = await asyncio.wait_for(waiter, timeout=4)
-                return [trade for trade in trades if not trade.order.whatIf]
-            finally:
-                if request_future(ib.wrapper, "openOrders") is request:
-                    finish_request(ib.wrapper, "openOrders")
+    async def _observed_open_orders(self) -> list[Any]:
+        """Read current-session observations without asking IB to replay orders."""
 
-        async with self._open_orders_lock:
-            return await self._read_connected_session(read)
+        async def read(ib: IB) -> list[Any]:
+            return [trade for trade in ib.openTrades() if not trade.order.whatIf]
+
+        return await self._read_connected_session(read)
 
     async def count_open_orders_for_deployment(self) -> int:
-        return len(await self._read_all_open_orders())
+        return len(await self._observed_open_orders())
 
     async def request_open_orders_for_quantity_limit(self) -> list[TradeUpdate]:
-        return [_trade_to_update(trade, "quantity_limit.open_orders") for trade in await self._read_all_open_orders()]
+        trades = await self._observed_open_orders()
+        return [_trade_to_update(trade, "callback_cache.open_orders") for trade in trades]
 
     async def request_open_orders(self) -> list[TradeUpdate]:
-        """Retrieve open orders from IB and convert them into trade updates."""
-
-        async def fetch(ib: IB) -> list[TradeUpdate]:
-            in_progress = request_future(ib.wrapper, "openOrders")
-            if in_progress is not None:
-                await asyncio.wait_for(asyncio.shield(in_progress), timeout=4)
-            method = getattr(ib, "reqOpenOrdersAsync", None)
-            if not callable(method):
-                LOGGER.debug("IB client does not expose reqOpenOrdersAsync; skipping poll")
-                return []
-            try:
-                trades = await method()
-            except Exception as exc:  # pragma: no cover - network failure
-                LOGGER.exception("Failed to request open orders from IB", exc_info=exc)
-                return []
-
-            updates: list[TradeUpdate] = []
-            for trade in trades or []:
-                try:
-                    update = _trade_to_update(trade, "poll.open_orders")
-                except Exception:
-                    # Fallback to defensive conversion if helper fails unexpectedly
-                    status = getattr(trade, "orderStatus", None)
-                    order = getattr(trade, "order", None)
-                    commission_report = getattr(trade, "commissionReport", None)
-                    commission = _optional_float(_safe_get(status, "commission"))
-                    realized_pnl = _optional_float(_get_pnl_value(status, "realized"))
-                    unrealized_pnl = _optional_float(_get_pnl_value(status, "unrealized"))
-                    if _commission_report_has_effective_values(commission_report):
-                        commission = _add_optional_numbers(
-                            commission, _optional_float(_safe_get(commission_report, "commission"))
-                        )
-                        realized_pnl = _add_optional_numbers(
-                            realized_pnl,
-                            _effective_report_pnl_value(commission_report, "realized"),
-                        )
-                        unrealized_pnl = _add_optional_numbers(
-                            unrealized_pnl,
-                            _effective_report_pnl_value(commission_report, "unrealized"),
-                        )
-                    update = TradeUpdate(
-                        adapter_id=IBKR_ADAPTER_ID,
-                        adapter_order_id=_safe_get(order, "orderId") or _safe_get(status, "orderId"),
-                        adapter_order_ref=(str(_safe_get(order, "permId")) if _safe_get(order, "permId") not in (None, "") else None),
-                        adapter_metadata={"schemaVersion": 1, "native": {"openClose": str(_safe_get(order, "openClose") or "")}},
-                        status=getattr(status, "status", None),
-                        filled=_optional_float(getattr(status, "filled", None)),
-                        remaining=_optional_float(getattr(status, "remaining", None)),
-                        avg_fill_price=_optional_float(getattr(status, "avgFillPrice", None)),
-                        last_fill_price=_optional_float(getattr(status, "lastFillPrice", None)),
-                        commission=commission,
-                        realized_pnl=realized_pnl,
-                        unrealized_pnl=unrealized_pnl,
-                        event_time=datetime.now(timezone.utc),
-                        message={
-                            "source": "poll.open_orders",
-                            "status": _order_status_to_dict(status),
-                            "order": _order_to_dict(order),
-                            "contract": _contract_to_dict(getattr(trade, "contract", None)),
-                            "commissionReport": _commission_report_to_dict(commission_report),
-                        },
-                    )
-                updates.append(update)
-            return updates
-
-        async with self._open_orders_lock:
-            return await self._run_with_ib_async(fetch)
+        return await self.request_open_orders_for_quantity_limit()
 
     async def request_executions(
         self, since: datetime | str | None = None
     ) -> list[TradeUpdate]:
-        """Request the latest executions from IB."""
+        """Project executions already delivered on the current connection."""
+        lower_bound = _parse_ib_datetime_input(since) if isinstance(since, str) else since
+        if since is not None and lower_bound is None:
+            raise ValueError("Invalid execution history timestamp")
+        if lower_bound is not None and lower_bound.tzinfo is None:
+            lower_bound = lower_bound.replace(tzinfo=timezone.utc)
+        account = self._settings.account
 
         async def fetch(ib: IB) -> list[TradeUpdate]:
-            method = getattr(ib, "reqExecutionsAsync", None)
-            if not callable(method):
-                LOGGER.debug("IB client does not expose reqExecutionsAsync; skipping poll")
-                return []
-
-            execution_filter: ExecutionFilter | None = None
-            if since is not None:
-                execution_filter = ExecutionFilter()
-                execution_filter.time = _coerce_ib_execution_filter_time(since)
-                account = getattr(self._settings, "account", None)
-                if account:
-                    execution_filter.acctCode = account
-
-            try:
-                if execution_filter is not None:
-                    LOGGER.debug(
-                        "IB executions request timestamp prepared",
-                        extra={
-                            "event": "ib.request.executions.timestamp",
-                            "raw_since": str(since),
-                            "filter_time": execution_filter.time,
-                            "account": getattr(execution_filter, "acctCode", None),
-                        },
-                    )
-                if execution_filter is None:
-                    executions = await method()  # type: ignore[misc]
-                else:
-                    executions = await method(execution_filter)  # type: ignore[misc]
-            except TypeError:
-                try:
-                    if execution_filter is None:
-                        executions = await method(None)  # type: ignore[misc]
-                    else:
-                        executions = await method()  # type: ignore[misc]
-                except Exception as exc:  # pragma: no cover - unexpected signature
-                    LOGGER.exception("Failed to request executions from IB", exc_info=exc)
-                    return []
-            except Exception as exc:  # pragma: no cover - network failure
-                LOGGER.exception("Failed to request executions from IB", exc_info=exc)
-                return []
-
+            executions = ib.fills()
             updates: list[TradeUpdate] = []
             for entry in executions or []:
                 contract = getattr(entry, "contract", None)
@@ -1848,6 +1730,11 @@ class IBAsyncClient:
                     with suppress(Exception):
                         event_time = _parse_ib_datetime(exec_time)
 
+                if account and _safe_get(execution, "acctNumber") != account:
+                    continue
+                if lower_bound is not None and (event_time is None or event_time < lower_bound):
+                    continue
+
                 updates.append(
                     TradeUpdate(
                         adapter_id=IBKR_ADAPTER_ID,
@@ -1864,7 +1751,7 @@ class IBAsyncClient:
                         unrealized_pnl=unrealized_pnl,
                         event_time=event_time or datetime.now(timezone.utc),
                         message={
-                            "source": "poll.executions",
+                            "source": "callback_cache.executions",
                             "contract": _contract_to_dict(contract),
                             "execution": _execution_to_dict(execution),
                             "commissionReport": _commission_report_to_dict(commission_report),
@@ -1873,44 +1760,16 @@ class IBAsyncClient:
                 )
             return updates
 
-        return await self._run_with_ib_async(fetch)
+        return await self._read_connected_session(fetch)
 
     async def request_completed_orders(self) -> list[TradeUpdate]:
-        """Retrieve completed orders from IB and convert them into trade updates."""
+        """Project terminal order callbacks in this session."""
 
         async def fetch(ib: IB) -> list[TradeUpdate]:
-            method = getattr(ib, "reqCompletedOrdersAsync", None)
-            if not callable(method):
-                LOGGER.debug("IB client does not expose reqCompletedOrdersAsync; skipping poll")
-                return []
+            return [_trade_to_update(trade, "callback_cache.completed_orders") for trade in ib.trades()
+                    if trade.isDone() and not trade.order.whatIf]
 
-            try:
-                from .options_account_native import wait_completed_orders
-                pending=request_future(ib.wrapper, "completedOrders")
-                # IB gives this stream no request ID. Reuse the existing full
-                # download instead of replacing a native account reader's
-                # Future and leaving it permanently unresolved.
-                trades = (await wait_completed_orders(pending,timeout=4)
-                          if pending is not None else await method(apiOnly=False))
-            except TypeError:
-                try:
-                    trades = await method()
-                except Exception as exc:  # pragma: no cover - network failure
-                    LOGGER.exception("Failed to request completed orders from IB", exc_info=exc)
-                    return []
-            except Exception as exc:  # pragma: no cover - network failure
-                LOGGER.exception("Failed to request completed orders from IB", exc_info=exc)
-                return []
-
-            updates: list[TradeUpdate] = []
-            for trade in trades or []:
-                try:
-                    updates.append(_trade_to_update(trade, "poll.completed_orders"))
-                except Exception:  # pragma: no cover - defensive conversion
-                    LOGGER.exception("Failed to convert completed order trade update")
-            return updates
-
-        return await self._run_with_ib_async(fetch)
+        return await self._read_connected_session(fetch)
 
     async def get_historical_data(
         self,
@@ -3032,10 +2891,8 @@ class IBAsyncClient:
                 else:
                     self._position_listener = _handle_position_event
 
-        req_positions = getattr(ib, "reqPositions", None)
-        if callable(req_positions):
-            with suppress(Exception):
-                req_positions()
+        # The connection owns the position subscription. Installing a local
+        # consumer never starts another download.
         self._schedule_position_snapshot_emit(ib, "position_listener_install", delay=0.0)
         self._schedule_position_snapshot_emit(ib, "position_listener_install", delay=0.5)
 
@@ -3046,11 +2903,6 @@ class IBAsyncClient:
                 with suppress(Exception):
                     position_event -= self._position_listener  # type: ignore[operator]
             self._position_listener = None
-
-        cancel_positions = getattr(ib, "cancelPositions", None)
-        if callable(cancel_positions):
-            with suppress(Exception):
-                cancel_positions()
 
     def _install_account_listeners(self, ib: IB) -> None:
         if self._account_update_handler is None:
@@ -4548,19 +4400,6 @@ def _require_contract(contract: Any) -> Any:
 
 
 _IB_TIMESTAMP_ZONE = ZoneInfo("America/New_York")
-
-
-def _coerce_ib_execution_filter_time(value: datetime | str) -> str:
-    """Format IB execution filter time without a timezone suffix."""
-
-    if isinstance(value, str):
-        parsed = _parse_ib_datetime_input(value)
-        if parsed is None:
-            return value
-        value = parsed
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(_IB_TIMESTAMP_ZONE).strftime("%Y%m%d %H:%M:%S")
 
 
 def _localize_ib_datetime(value: datetime) -> datetime:

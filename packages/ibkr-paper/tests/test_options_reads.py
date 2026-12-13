@@ -238,7 +238,7 @@ def flex_xml(contract, binding, *, account="DU-OPTIONS-FIXTURE", kind="Assignmen
     return tostring(root)
 
 
-async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_snapshot=None, exercise_orders=False, gate_factory=None, consume_event=None, cancel_sender=None, reconcile_reader=None, preview_reader=None, calendar_reader=None, delayed_greeks=False, research_early_metrics=False, parallel_account_sources=False, cached_position_metadata=False):
+async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_snapshot=None, exercise_orders=False, gate_factory=None, consume_event=None, cancel_sender=None, preview_reader=None, calendar_reader=None, delayed_greeks=False, research_early_metrics=False, parallel_account_sources=False, cached_position_metadata=False):
     expiry = (datetime.now(timezone.utc) + timedelta(days=30)).date()
     expiry_native, expiry_occ = expiry.strftime("%Y%m%d"), expiry.strftime("%y%m%d")
     ib = IB()
@@ -387,15 +387,12 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         delayed_greeks = False
         await market_data_flow(adapter, ib, request, monkeypatch, calendar_reader=calendar_reader)
 
-        canceled_accounts, canceled_positions, retained = [], [], {}
+        canceled_accounts, retained = [], {}
         decoder = ib.client.decoder
         protobuf = hasattr(decoder, "processProtoBuf")
         if protobuf:
             from ib_async._pb.AccountUpdateMulti_pb2 import AccountUpdateMulti
             from ib_async._pb.AccountUpdateMultiEnd_pb2 import AccountUpdateMultiEnd
-            from ib_async._pb.PositionMulti_pb2 import PositionMulti
-            from ib_async._pb.PositionMultiEnd_pb2 import PositionMultiEnd
-            from ib_async._proto.contracts import createContractProto
 
         def account_values(req_id, account, model, ledger_only):
             assert (account, model, ledger_only) == ("DU-OPTIONS-FIXTURE", "", False)
@@ -416,39 +413,21 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
                     decoder.interpret(["74", "1", str(req_id)])
             asyncio.get_running_loop().call_soon(receive)
 
-        def positions(req_id, account, model):
-            assert (account, model) == ("DU-OPTIONS-FIXTURE", "")
-            def receive():
-                # Real decoder and wrapper callbacks, not a prebuilt Account DTO.
-                for strike, qty, cost in ((590, "2", "240"), (595, "-2", "90")):
-                    contract = adapter._option_catalog[str(1000 + strike)][2].contract
-                    if protobuf:
-                        row = PositionMulti(reqId=req_id, account=account, contract=createContractProto(contract),
-                                            position=qty, avgCost=float(cost), modelCode=model)
-                        decoder.processProtoBuf(71, row.SerializeToString())
-                    else:
-                        decoder.interpret(["71", "1", str(req_id), account, str(1000 + strike),
-                            "SPY", "OPT", expiry_native, str(strike), "C", "100", "", "USD",
-                            f"SPY   {expiry_occ}C{strike * 1000:08d}", "SPY", qty, cost, model])
-                    # Same native account's existing portfolio callback gives
-                    # an independent total-cost sample; it is not a new quote.
-                    ib.wrapper.updatePortfolio(contract, Decimal(qty), 2.5 if strike == 590 else 1.0,
-                        500.0 if strike == 590 else -200.0, float(cost),
-                        20.0 if strike == 590 else -20.0, 0.0, account)
-                ib.wrapper.positionMulti(req_id,account,'',Stock('SPY','SMART','USD',conId=100),Decimal('-100'),0.)
-                if protobuf:
-                    decoder.processProtoBuf(72, PositionMultiEnd(reqId=req_id).SerializeToString())
-                else:
-                    decoder.interpret(["72", "1", str(req_id)])
-            asyncio.get_running_loop().call_soon(receive)
+        from algo_trader_broker_adapter_ibkr_paper.options_account_native import PositionSubscription
 
-        def orders():
-            def receive():
-                ib.wrapper.openOrder(17, native, Order(orderId=17, clientId=40, permId=19001,
-                    account="DU-OPTIONS-FIXTURE", totalQuantity=2, action="BUY", orderType="LMT", lmtPrice=1.25),
-                    OrderState(status="Submitted"))
-                ib.wrapper.openOrderEnd()
-            asyncio.get_running_loop().call_soon(receive)
+        account = "DU-OPTIONS-FIXTURE"
+        ib.ati_positions = PositionSubscription(ib)
+        for strike, qty, cost in ((590, "2", 240.), (595, "-2", 90.)):
+            contract = adapter._option_catalog[str(1000 + strike)][2].contract
+            ib.wrapper.position(account, contract, Decimal(qty), cost)
+            ib.wrapper.updatePortfolio(contract, Decimal(qty), 2.5 if strike == 590 else 1.0,
+                500.0 if strike == 590 else -200.0, cost,
+                20.0 if strike == 590 else -20.0, 0.0, account)
+        ib.wrapper.position(account, Stock("SPY", "SMART", "USD", conId=100), Decimal('-100'), 0.)
+        ib.ati_positions.ready()
+        ib.wrapper.openOrder(17, native, Order(orderId=17, clientId=40, permId=19001,
+            account=account, totalQuantity=2, action="BUY", orderType="LMT", lmtPrice=1.25),
+            OrderState(status="Submitted"))
 
         async def retain(raw):
             digest = sha256(raw).hexdigest()
@@ -457,13 +436,10 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
 
         monkeypatch.setattr(ib.client, "reqAccountUpdatesMulti", account_values)
         monkeypatch.setattr(ib.client, "cancelAccountUpdatesMulti", canceled_accounts.append)
-        monkeypatch.setattr(ib.client, "reqPositionsMulti", positions)
-        monkeypatch.setattr(ib.client, "cancelPositionsMulti", canceled_positions.append)
-        monkeypatch.setattr(ib.client, "reqAllOpenOrders", orders)
         def unexpected_trade_history(*_):
             pytest.fail('Financial snapshot must not download trade results')
-        monkeypatch.setattr(ib.client, "reqCompletedOrders", unexpected_trade_history)
-        monkeypatch.setattr(ib.client, "reqExecutions", unexpected_trade_history)
+        for method in ("reqPositionsMulti", "reqAllOpenOrders", "reqCompletedOrders", "reqExecutions"):
+            monkeypatch.setattr(ib.client, method, unexpected_trade_history)
         permissions = await adapter.option_account_permissions(scope)
         assert permissions.approval_status == "UNKNOWN" and permissions.permitted_structures == ()
         assert permissions.approval_authority == permissions.trading_authority == "ORDER_VALIDATION"
@@ -509,18 +485,12 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         store.source_statement = AsyncMock(side_effect=AssertionError("Current account must not read Flex"))
         if parallel_account_sources:
             from algo_trader_broker_adapter_ibkr_paper import options_account as account_module
-            native_positions, native_values = account_module.positions, account_module.account_values
-            position_started, funds_started = asyncio.Event(), asyncio.Event()
-            async def joined_positions(*args, **kwargs):
-                position_started.set()
-                await asyncio.wait_for(funds_started.wait(),1)
-                return await native_positions(*args,**kwargs)
-            async def joined_values(*args, **kwargs):
-                funds_started.set()
-                await asyncio.wait_for(position_started.wait(),1)
-                return await native_values(*args,**kwargs)
-            monkeypatch.setattr(account_module,'positions',joined_positions)
-            monkeypatch.setattr(account_module,'account_values',joined_values)
+            native_values = account_module.account_values
+            original_position_time = next(iter(ib.ati_positions.rows.values()))['received_at']
+            async def delayed_values(*args, **kwargs):
+                await asyncio.sleep(0.02)
+                return await native_values(*args, **kwargs)
+            monkeypatch.setattr(account_module, 'account_values', delayed_values)
         before_bindings = {key: value[0] for key, value in adapter._option_catalog.items()}
         if cached_position_metadata:
             async def unexpected_qualification(*args, **kwargs):
@@ -531,9 +501,8 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
             assert all(position.binding == before_bindings[position.binding.broker_contract_id] for position in state.positions)
             monkeypatch.setattr(ib, 'reqContractDetailsAsync', contract_details)
         if parallel_account_sources:
-            assert position_started.is_set() and funds_started.is_set()
-            monkeypatch.setattr(account_module,'positions',native_positions)
-            monkeypatch.setattr(account_module,'account_values',native_values)
+            assert state.positions[0].broker_as_of == original_position_time
+            monkeypatch.setattr(account_module, 'account_values', native_values)
         store.page.assert_not_awaited()
         store.source_statement.assert_not_awaited()
         store.page = read_statement_page
@@ -583,16 +552,16 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert "IB_POSITION_COST_UNIT_UNVERIFIED" not in state.quality_reasons
         assert state.positions_complete and not state.unresolved_positions
         stock = state.stock_inventory
-        assert stock.complete and stock.source == 'IB_POSITION_MULTI'
+        assert stock.complete and stock.source == 'IB_POSITION_SUBSCRIPTION'
         assert [(item.instrument_id,item.symbol,item.signed_quantity) for item in stock.positions] == [('IBKR:100','SPY','-100')]
         assert stock.raw_ref in retained and stock.positions[0].raw_ref in retained
-        assert json.loads(retained[stock.raw_ref])['source'] == 'IB_POSITION_MULTI'
-        assert state.orders_complete and not state.executions_complete and not state.lifecycle_complete
+        assert json.loads(retained[stock.raw_ref])['source'] == 'IB_POSITION_SUBSCRIPTION'
+        assert not state.orders_complete and not state.executions_complete and not state.lifecycle_complete
         assert [(r.broker_order_session_key, r.broker_order_id) for r in state.open_order_refs] == [("IBKR_PERM_ID", "19001")]
         assert state.source_checkpoint in retained
         assert not state.cash_executions
         assert option_from_payload(type(state), dataclass_to_payload(state)) == state
-        assert len(canceled_accounts) == 2 and len(canceled_positions) == 1
+        assert len(canceled_accounts) == 2
         assert not requests(ib.wrapper)
         assert "positionMulti" not in ib.wrapper.__dict__ and "openOrder" not in ib.wrapper.__dict__
         if consume_account is not None:
@@ -600,7 +569,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         if exercise_orders:
             await submission_flow(adapter, ib, scope, monkeypatch, gate_factory=gate_factory,
                                   consume_event=consume_event, cancel_sender=cancel_sender,
-                                  reconcile_reader=reconcile_reader, preview_reader=preview_reader)
+                                  preview_reader=preview_reader)
         client._connected_since = datetime.now(timezone.utc)
         with pytest.raises(BrokerContractError, match="connection changed"):
             await adapter.option_snapshot(request)
@@ -790,13 +759,13 @@ def test_option_calendar_rejects_unproven_zone_or_market_date(zone, hours, reaso
     assert caught.value.details["calendar_reason"] == reason
 
 
-async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None, consume_event=None, cancel_sender=None, reconcile_reader=None, preview_reader=None):
+async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None, consume_event=None, cancel_sender=None, preview_reader=None):
     from algo_trader_broker_sdk.options_capabilities import OptionCapability, OptionShapeCapability
     from algo_trader_broker_sdk.submission_gate import order_fingerprint
     from algo_trader_broker_adapter_ibkr_paper.options_orders import build_order
     stored, sockets, evidence = [], [], []
     preview_sockets, previewing = [], False
-    native_orders, native_fills, native_fees, originals = {}, [], {}, {}
+    native_orders, native_fills = {}, []
     ib.client.connState = ib.client.CONNECTED
     ib.client._serverVersion = ib.client.MaxClientVersion
     ib.client.clientId = ib.wrapper.clientId = 40
@@ -864,46 +833,13 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             asyncio.get_running_loop().call_soon(ib.wrapper.openOrder, order_id,
                 deepcopy(contract), returned, state)
 
-    def open_orders():
-        def receive():
-            for contract, order, state in native_orders.values():
-                if state.status not in {"Filled", "Cancelled"}:
-                    ib.wrapper.openOrder(order.orderId, deepcopy(contract), deepcopy(order), deepcopy(state))
-            ib.wrapper.openOrderEnd()
-        asyncio.get_running_loop().call_soon(receive)
-
-    def completed_orders(api_only):
-        assert api_only is False
-        def receive():
-            for contract, order, state in native_orders.values():
-                if state.status in {"Filled", "Cancelled"}:
-                    # These fields are absent from the real completedOrder wire.
-                    native = deepcopy(order)
-                    native.clientId = native.orderId = 0
-                    completed = deepcopy(state)
-                    if hasattr(ib.client, "sendProto"):
-                        completed.completedStatus = ("Filled Size: 2" if state.status == "Filled"
-                                                     else "Cancelled by Trader")
-                        completed.status = ""
-                    ib.wrapper.completedOrder(deepcopy(contract), native, completed)
-            ib.wrapper.completedOrdersEnd()
-        asyncio.get_running_loop().call_soon(receive)
-
-    def executions(req_id, query):
-        assert query.acctCode == "DU-OPTIONS-FIXTURE" and query.time == ""
-        def receive():
-            for contract, execution in native_fills:
-                ib.wrapper.execDetails(req_id, deepcopy(contract), deepcopy(execution))
-                if execution.execId in native_fees:
-                    ib.wrapper.commissionReport(deepcopy(native_fees[execution.execId]))
-            ib.wrapper.execDetailsEnd(req_id)
-        asyncio.get_running_loop().call_soon(receive)
+    def unexpected_history(*_):
+        pytest.fail("Broker result downloads are retired")
 
     monkeypatch.setattr(ib.client.conn, "sendMsg", socket_send)
     monkeypatch.setattr(ib.client, "placeOrder", place)
-    monkeypatch.setattr(ib.client, "reqAllOpenOrders", open_orders)
-    monkeypatch.setattr(ib.client, "reqCompletedOrders", completed_orders)
-    monkeypatch.setattr(ib.client, "reqExecutions", executions)
+    for method in ("reqPositionsMulti", "reqAllOpenOrders", "reqCompletedOrders", "reqExecutions"):
+        monkeypatch.setattr(ib.client, method, unexpected_history)
     ib.newOrderEvent += acknowledge
     try:
         bindings = tuple(adapter._option_catalog[key][0] for key in ("1590", "1595"))
@@ -961,7 +897,6 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             result = await adapter.submit_option_order_guarded(request, gate)
             if not gate_factory:
                 assert request.legs[0].binding.qualified_at == old_binding.qualified_at
-            originals[request.client_order_id] = request
             assert gate.consumed and result.status == "ACKNOWLEDGED"
             assert result.parent_order_ref and all(leg.filled_contracts == 0 for leg in result.legs)
             payload = json.loads(stored[-1])
@@ -1003,7 +938,6 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 native_fills.append((deepcopy(contracts[index]), deepcopy(execution)))
                 ib.wrapper.execDetails(-1, contracts[index], execution)
                 report = CommissionReport(execId=execution.execId, currency="USD", **{commission_field: Decimal("0.65")})
-                native_fees[execution.execId] = deepcopy(report)
                 ib.wrapper.commissionReport(report)
             if combo:
                 aggregate = replace(execution, execId=f"0001.abcdef.{payload['order_id']:02d}P.01", side="BOT", price=-1.5)
@@ -1043,30 +977,16 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         native_fills.append((deepcopy(original_contract), deepcopy(corrected)))
         ib.wrapper.execDetails(-1, original_contract, corrected)
         corrected_fee = CommissionReport(execId=corrected.execId, currency="USD", **{commission_field: Decimal("0.60")})
-        native_fees[corrected.execId] = deepcopy(corrected_fee)
         ib.wrapper.commissionReport(corrected_fee)
         await adapter._option_events.flush()
-        # Recover from provider downloads, without relying on ib_async's cache.
+        # The order lookup reads exactly the native bytes already received.
         assert all(event.delivery == 'PUSH' for event in evidence if event.source == 'IB_OPTION_CALLBACK')
-        ib.wrapper.trades.clear()
-        ib.wrapper.permId2Trade.clear()
-        ib.wrapper.fills.clear()
-        adapter._option_events.executions.clear()
-        from algo_trader_broker_sdk.options import ReconcileOptionsRequest
         from algo_trader_broker_sdk.options_events import OptionNativeOrderQuery
-        async def resolve_order(reference):
-            return originals.get(reference)
-        reconciliation_request = ReconcileOptionsRequest(**asdict(scope), since=None, cursor=None)
-        reconciled = (await adapter.reconcile_options(reconciliation_request, resolve_order=resolve_order)
-            if reconcile_reader is None else await reconcile_reader(adapter, reconciliation_request))
-        assert [order.status for order in reconciled.orders] == ["FILLED", "CANCELED"]
-        assert [order.filled_groups for order in reconciled.orders] == [2, 1]
-        assert [order.remaining_groups for order in reconciled.orders] == [0, 1]
-        assert reconciled.positions_complete and not reconciled.complete and not reconciled.executions_complete
-        assert not reconciled.executions and not reconciled.activities
-        detail = await adapter.read_option_order_evidence(OptionNativeOrderQuery(**asdict(scope), order_id=reconciled.orders[1].parent_order_ref))
-        assert detail.delivery == 'READ'
-        assert json.loads(detail.raw_payload)["order"]["orderId"] == 0
+        detail_id = str(next(order.permId for _, order, state in native_orders.values() if state.status == "Cancelled"))
+        detail = await adapter.read_option_order_evidence(OptionNativeOrderQuery(**asdict(scope), order_id=detail_id))
+        frame = json.loads(detail.raw_payload)
+        assert detail.delivery == 'PUSH' and frame["order"]["permId"] == int(detail_id)
+        assert frame["state"]["status"] == "Cancelled"
         assert sum(event.source == "IB_OPTION_SUBMISSION" for event in evidence) == 2
         async def resolve(native_id, symbol):
             from algo_trader_broker_sdk.options import QualificationResult
@@ -1079,10 +999,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             assert fact.session_key == "IBKR_PERM_ID"
             fills.extend(fact.executions)
             fees.extend(fact.fees)
-        # Identical download callbacks are coalesced; observations that enrich
-        # the parent after cache recovery still remain. No financial version
-        # is removed: the same four native identities and quantities survive.
-        assert len(fills) == len(fees) == 8
+        assert len(fills) == len(fees) == 4
         unique = {fill.execution_id: fill for fill in fills}
         assert len(unique) == 4 and [fill.price for fill in unique.values()] == ["1.25", "1.25", "2.25", "1.24"]
         assert [fill.contracts for fill in unique.values()] == [2, 1, 1, 2]
@@ -1090,35 +1007,10 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         assert revised.revision.original_execution_id == original_execution.execId and revised.revision.revision == 2
         assert all(fee.fee_cash == ("0.6" if fee.revision is not None else "0.65") for fee in fees)
         if gate_factory is None:
-            # Continue the native read/send walkthrough with the admitted cash
-            # order control port, preserving completedOrder's explicit zero fill.
-            from algo_trader_broker_sdk.cash_control import CashOrderQuery
-            cash_order = Order(orderId=990, clientId=40, permId=20990, orderRef="fixture-cash",
-                account="DU-OPTIONS-FIXTURE", action="BUY", orderType="LMT", totalQuantity=1,
-                lmtPrice=20, tif="DAY", filledQuantity=0)
-            native_orders[990] = [Stock("SPY", "SMART", "USD", conId=100), cash_order, OrderState(status="Submitted")]
-            cash = CashOrderQuery(**asdict(scope), client_order_id="fixture-cash", broker_order_id="990",
-                instrument_id="IBKR:100", symbol="SPY", side="BUY", quantity="1", limit_price="20", tif="DAY")
-            before = await adapter.read_cash_order(cash)
-            assert before.state.status == "WORKING" and before.state.filled_quantity is None
-            async def retain_cash(raw):
-                stored.append(raw)
-            cash_gate = SubmissionGate(validate, lambda: None, retain_native=retain_cash)
-            assert await adapter.cancel_cash_order_guarded(cash, cash_gate) == "REQUESTED" and cash_gate.consumed
-            terminal = await adapter.read_cash_order(cash)
-            assert terminal.state.status == "CANCELLED" and terminal.state.filled_quantity == "0"
-            assert json.loads(terminal.raw_payload)["completed"] is True
-            assert json.loads(stored[-1])["source"] == "IB_CASH_CANCEL"
-            assert terminal.state.broker_order_id == "IBKR_PERM_ID:20990"
-            # Exercise the native SELL/CLOSE boundary with the same STK. The
-            # original durable cash guard remains responsible for owned lots.
+            # The native SELL/CLOSE gate still requires an actual position callback.
             from algo_trader_broker_sdk import StockOrderRequest
-            position = [1]
-            def cash_positions(req_id, account, model):
-                ib.wrapper.positionMulti(req_id, account, model, native_orders[990][0], position[0], 20.0)
-                ib.wrapper.positionMultiEnd(req_id)
-            monkeypatch.setattr(ib.client, "reqPositionsMulti", cash_positions)
-            ib.wrapper.position("DU-OPTIONS-FIXTURE", native_orders[990][0], 1, 20.0)
+            stock_contract = Stock("SPY", "SMART", "USD", conId=100)
+            ib.wrapper.position("DU-OPTIONS-FIXTURE", stock_contract, 1, 20.0)
             async def cash_authority():
                 stored.append(b"explicit-fixture-cash-authority")
             close_gate = SubmissionGate(cash_authority, lambda: None)
@@ -1139,8 +1031,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 return ref
             booked = await adapter.option_account_state(scope, retain_lifecycle=archive_cash)
             assert not booked.cash_executions
-            position[0] = 0
-            ib.wrapper.position("DU-OPTIONS-FIXTURE", native_orders[990][0], 0, 20.0)
+            ib.wrapper.position("DU-OPTIONS-FIXTURE", stock_contract, 0, 20.0)
             denied = SubmissionGate(cash_authority, lambda: None)
             with pytest.raises(BrokerContractError, match="exceeds the native position in its reducing direction"):
                 await adapter.place_stock_order_guarded(close, denied)

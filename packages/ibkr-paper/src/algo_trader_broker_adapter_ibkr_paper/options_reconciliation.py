@@ -1,18 +1,17 @@
-"""Current IB order/position reads and overlapping native execution recovery."""
+"""Read and interpret retained IB option order callbacks."""
 
 from collections import Counter
 from decimal import Decimal
 import re
 
-from algo_trader_broker_sdk import BrokerContractError
 from algo_trader_broker_sdk.options import (
-    OptionLegOrderState, OptionOrderState, OptionPosition, OptionReconciliation, ReconcileOptionsRequest, check,
+    OptionLegOrderState, OptionOrderState, check,
 )
 from algo_trader_broker_sdk.options_events import OptionNativeOrderQuery, OptionRawEvent
 
-from .options_account_native import completed_orders, completion_status, executions, open_orders
+from .options_account_native import completion_status
 from .options_events import SOURCE, STATUS, execution_revision
-from .options_reads import native_decimal, now_wire
+from .options_reads import native_decimal
 from .options_orders import matches_open_close
 
 
@@ -91,34 +90,6 @@ def order_state(original, row, fills, account):
         original.groups - matched, tuple(legs), residual, row["received_at"])
 
 
-async def native_snapshot(adapter, request):
-    async def read(ib, bound):
-        stream = getattr(adapter, "_option_events", None)
-        check(stream is not None and stream.ib is ib and stream.bound == bound and not stream.closed and stream.failure is None,
-              "IB reconciliation requires the current durable callback sink")
-        async with adapter._option_account_read_lock:
-            working = await open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-            completed = await completed_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-            history = await executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-        await stream.flush()
-        return bound, working, completed, history
-    return await adapter._option_read(request, read)
-
-
-def native_rows(working, completed):
-    records = {}
-    # The completed-order request follows the working-order snapshot. Its
-    # terminal observation wins if the order finished between the two reads.
-    for page in (working, completed):
-        for row in page["orders"]:
-            if row["contract"]["secType"] not in {"OPT", "BAG"}:
-                continue
-            order = row["order"]
-            key = (order["permId"], order["clientId"], row["order_id"]) if order["permId"] <= 0 else order["permId"]
-            records[key] = row
-    return tuple(records.values())
-
-
 async def read_order(adapter, request):
     check(type(request) is OptionNativeOrderQuery and re.fullmatch(r"[1-9][0-9]*", request.order_id) is not None,
           "IB order lookup requires an exact permanent ID")
@@ -132,32 +103,3 @@ async def read_order(adapter, request):
         return OptionRawEvent(bound.scope, SOURCE, raw, request.order_id, delivery='PUSH')
 
     return await adapter._option_read(request, read)
-
-
-async def reconcile(adapter, request, *, resolve_order):
-    check(type(request) is ReconcileOptionsRequest and request.cursor is None, "IB finite reconciliation has no page cursor")
-    account = await adapter.option_account_state(request)
-    bound, working, completed, history = await native_snapshot(adapter, request)
-    rows = native_rows(working, completed)
-    references = Counter(row["order"]["orderRef"] for row in rows)
-    orders, unresolved = [], ["IB_ORDER_HISTORY_WINDOW_LIMITED", "IB_EXECUTION_HISTORY_WINDOW_LIMITED",
-                             "IB_MANUAL_ORDER_VISIBILITY_UNVERIFIED", "IB_LIFECYCLE_RECONCILIATION_REQUIRED"]
-    for row in rows:
-        order = row["order"]
-        original = await resolve_order(order["orderRef"]) if resolve_order is not None and order["orderRef"] else None
-        try:
-            check(original is not None and references[order["orderRef"]] == 1
-                  and (original.execution_target, original.account, original.environment) ==
-                  (bound.scope.execution_target, bound.scope.account, bound.scope.environment),
-                  "IB order has no unique retained command in this account")
-            orders.append(order_state(original, row, history["executions"], bound.native_account_ref))
-        except BrokerContractError:
-            unresolved.append("order:" + str(order["permId"]))
-    unresolved += ["position:" + item.broker_position_ref for item in account.unresolved_positions]
-    positions = tuple(OptionPosition(item.binding, item.signed_contracts, None, "UNKNOWN", item.broker_as_of)
-                      for item in account.positions)
-    # The actual individual callbacks already reached the durable event sink.
-    # A download-end marker is not full historical or fee/lifecycle coverage.
-    return OptionReconciliation(tuple(orders), positions, (), (), False,
-        account.positions_complete and not account.unresolved_positions, False, False,
-        tuple(sorted(set(unresolved))), None, now_wire())

@@ -16,7 +16,7 @@ from algo_trader_broker_sdk.options_account import (
     OptionAccountState, UnresolvedOptionPosition,
 )
 
-from .options_account_native import account_values, open_orders, positions, raw_bytes, raw_value
+from .options_account_native import account_values, raw_bytes, raw_value, working_callbacks
 from .options_reads import contract_from_details, native_decimal, now_wire
 
 
@@ -187,13 +187,9 @@ async def account_display(adapter, request):
         account = bound.native_account_ref
         timeout = adapter._qualification_timeout
         async with adapter._option_account_read_lock:
-            sources = await asyncio.gather(account_values(ib, account, timeout=timeout),
-                positions(ib, account, timeout=timeout), open_orders(ib, account, timeout=timeout),
-                return_exceptions=True)
-            for source in sources:
-                if isinstance(source, BaseException):
-                    raise source
-        values, inventory, working = sources
+            values = await account_values(ib, account, timeout=timeout)
+            inventory = held_positions(ib, account)
+            working = working_callbacks(ib, account)
         money, power, not_ready = money_values(values)
         option_types = {'OPT', 'FOP'}
         option_positions = []
@@ -214,10 +210,18 @@ async def account_display(adapter, request):
         return dict(as_of=values['started_at'], received_at=now_wire(), currency='USD',
             equity_cash=money('NetLiquidation', required=False), cash_available=money('TotalCashValue', required=False),
             option_buying_power=money('AvailableFunds', required=False), positions=option_positions,
-            open_orders=option_orders, positions_complete=True, orders_complete=True,
+            open_orders=option_orders, positions_complete=inventory['complete'], orders_complete=False,
             raw_broker_buying_power={item.name:item.value for item in power},
             quality_reasons=['IB_ACCOUNT_NOT_READY'] if not_ready else [])
     return await adapter._option_read(request, read)
+
+
+def held_positions(ib, account):
+    subscriber = getattr(ib, 'ati_positions', None)
+    if subscriber is None:
+        return dict(source='IB_POSITION_SUBSCRIPTION', account=account, complete=False,
+                    completed_at=now_wire(), positions=[])
+    return subscriber.snapshot(account)
 
 
 async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None):
@@ -233,21 +237,13 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             return digest
 
         async with adapter._option_account_read_lock:
-            working = await open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
+            working = working_callbacks(ib, bound.native_account_ref)
             from .options_account_orders import option_working_orders
             option_orders, order_reasons, order_asset_refs = await option_working_orders(
                 adapter, ib, bound, working, retain=retain)
             await retain(working)
-            # Funds and positions use independent request IDs and callbacks.
-            # Join both even on failure and retain their original source times.
-            sources = await asyncio.gather(
-                positions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
-                account_values(ib, bound.native_account_ref, timeout=adapter._qualification_timeout),
-                return_exceptions=True)
-            for source in sources:
-                if isinstance(source, BaseException):
-                    raise source
-            inventory, values = sources
+            values = await account_values(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
+            inventory = held_positions(ib, bound.native_account_ref)
         read_money, raw_bp, not_ready = money_values(values)
         base_usd = {(row["tag"], row["currency"]): row["value"] for row in values["values"]}.get(("Currency", "BASE")) == "USD"
         portfolio = {item.contract.conId: item for item in ib.portfolio(bound.native_account_ref)}
@@ -267,7 +263,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
                     if native['currency'] != 'USD':
                         continue
                     check(type(native['conId']) is int and native['conId'] > 0, 'Stock position conId is missing')
-                    raw_ref = await retain(dict(source='IB_POSITION_MULTI',account=bound.native_account_ref,**row))
+                    raw_ref = await retain(dict(source=inventory['source'],account=bound.native_account_ref,**row))
                     stocks.append(stock_position('IBKR:' + str(native['conId']),native['symbol'],
                         signed_decimal(row['quantity']),'USD',raw_ref,row['received_at'],row['received_at']))
                 except (BrokerContractError, KeyError, ValueError, TypeError, InvalidOperation):
@@ -278,7 +274,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             if asset != 'OPT':
                 stock_reasons.append('STOCK_ASSET_CLASS_UNRESOLVED')
             quantity = signed_decimal(row["quantity"])
-            raw_ref = await retain(dict(source="IB_POSITION_MULTI", account=bound.native_account_ref, **row))
+            raw_ref = await retain(dict(source=inventory['source'], account=bound.native_account_ref, **row))
             con_id = native["conId"]
             position_ref = f"IBKR_CONID_{con_id}"
             try:
@@ -324,7 +320,9 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
         if unresolved:
             reasons.append("UNRESOLVED_OPTION_POSITIONS")
         stock_ref = await retain(inventory)
-        stock_inventory = make_stock_inventory('IB_POSITION_MULTI',tuple(stocks),not stock_reasons,
+        if not inventory['complete']:
+            stock_reasons.append('POSITION_SUBSCRIPTION_UNREADY')
+        stock_inventory = make_stock_inventory(inventory['source'],tuple(stocks),not stock_reasons,
             tuple(sorted(set(stock_reasons))),inventory['completed_at'],inventory['completed_at'],stock_ref)
         checkpoint = await retain(dict(source="IB_ACCOUNT_SNAPSHOT", values=values, positions=inventory, orders=working,
                                       native_scope=raw_value(bound.scope),
@@ -336,10 +334,7 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
         return OptionAccountState(bound.scope, str(uuid4()), values["started_at"], now_wire(), "USD",
             read_money("NetLiquidation"), read_money("TotalCashValue"), read_money("AvailableFunds", required=False),
             raw_bp, "AVAILABLE_FUNDS" if any(item.name == "AvailableFunds" for item in raw_bp) else "UNKNOWN",
-            # The all-open-order download ended successfully. Executions and
-            # lifecycle flags still describe historical coverage, not whether
-            # current Orders-owned fills and positions reconcile.
-            checkpoint, tuple(exact), tuple(unresolved), tuple(refs), (), True, True, False, False,
+            checkpoint, tuple(exact), tuple(unresolved), tuple(refs), (), inventory['complete'], False, False, False,
             tuple(sorted(set(reasons))), stock_inventory=stock_inventory,
             advisory_quality_reasons=("IB_POSITION_COST_UNIT_UNVERIFIED",)
                 if any(item.raw_cost_unit == "UNKNOWN" for item in exact) else None)

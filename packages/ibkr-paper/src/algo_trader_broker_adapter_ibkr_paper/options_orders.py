@@ -139,10 +139,6 @@ class IBOptionOrders:
         from .options_preview import preview_order
         return await preview_order(self, request)
 
-    async def reconcile_options(self, request, *, resolve_order=None):
-        from .options_reconciliation import reconcile
-        return await reconcile(self, request, resolve_order=resolve_order)
-
     async def read_option_order_evidence(self, request):
         from .options_reconciliation import read_order
         return await read_order(self, request)
