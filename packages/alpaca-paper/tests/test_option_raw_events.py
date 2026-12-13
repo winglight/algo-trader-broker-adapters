@@ -115,21 +115,24 @@ async def test_wrong_native_account_and_live_binding_cannot_install_event_sink()
 
 
 @pytest.mark.asyncio
-async def test_legacy_reconciliation_excludes_options_parents_children_and_unresolved_fills():
+async def test_stock_callback_view_excludes_options_parents_children_and_unclassified_frames():
     adapter, backend = await connected(Backend())
     stock = {**backend.order, "asset_class": "us_equity"}
     option = {**backend.order, "id": "option", "asset_class": "us_option"}
     parent = {**backend.order, "id": "combo", "asset_class": "", "order_class": "mleg"}
     unknown = {**stock, "id": "unknown", "asset_class": None}
-    async def orders(**kwargs): return [stock, option, parent, unknown]
-    async def fills(since):
-        return [dict(id="fill-" + oid, order_id=oid, symbol="UNPROVEN", qty="1", price="2",
-                     transaction_time="2026-10-05T10:00:00Z") for oid in ("order-uuid", "option", "combo", "unknown", "missing")]
-    backend.get_orders, backend.get_fill_activities = orders, fills
-    assert [event.adapter_order_id for event in await adapter.request_open_orders()] == ["order-uuid"]
+    retained = []
+    async def save(event): retained.append(event)
+    adapter.set_option_event_handler(VERIFIED, save)
+    for order in (stock, option, parent, unknown):
+        data = {"event":"fill", "execution_id":"fill-" + order["id"], "price":"2", "qty":"2",
+                "timestamp":"2026-12-01T15:00:00Z", "order":{**order, "status":"filled", "filled_qty":"2"}}
+        raw = json.dumps({"stream":"trade_updates", "data":data}).encode()
+        await backend.trade_handler(CapturedTradeFrame(raw, backend.raw_handler))
+    assert len(retained) == 3
+    assert await adapter.request_open_orders() == []
     assert [event.adapter_order_id for event in await adapter.request_completed_orders()] == ["order-uuid"]
-    for events in (await adapter.request_executions(), await adapter.request_executions_unchecked()):
-        assert [event.adapter_order_id for event in events] == ["order-uuid"]
+    assert [event.adapter_order_id for event in await adapter.request_executions("2026-12-01T00:00:00Z")] == ["order-uuid"]
 
 
 class Socket:

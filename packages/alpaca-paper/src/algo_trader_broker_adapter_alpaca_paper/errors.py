@@ -13,7 +13,7 @@ def unsupported(capability: str) -> BrokerCapabilityError:
 
 def outcome_unknown(*, client_order_id: str) -> BrokerOrderError:
     return BrokerOrderError(
-        "Alpaca order submission outcome is unknown; reconcile before retrying",
+        "Alpaca order submission outcome is unknown; await the original order callback",
         code="broker_order_outcome_unknown",
         details={"adapter_id": "alpaca_paper", "client_order_id": client_order_id},
     )

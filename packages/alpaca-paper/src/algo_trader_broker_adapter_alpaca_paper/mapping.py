@@ -90,19 +90,6 @@ def broker_status(native_status: Any) -> str:
     return _STATUS_MAP.get(text(native_status).strip().lower(), "Unknown")
 
 
-def execution_id(item: Any) -> str | None:
-    """Canonicalize Alpaca activity IDs to the live trade execution UUID."""
-
-    identifier = text(item).strip()
-    if not identifier:
-        return None
-    if "::" in identifier:
-        suffix = identifier.rsplit("::", 1)[-1].strip()
-        if suffix:
-            return suffix
-    return identifier
-
-
 def order_metadata(order: Any, *, event: str | None = None) -> dict[str, Any]:
     native_status = text(value(order, "status"))
     native: dict[str, Any] = {"status": native_status}
@@ -206,7 +193,7 @@ def map_trade_update(
         message={
             "symbol": text(value(order, "symbol")).strip().upper(),
             "account": None,
-            "source": "alpaca_trade_update" if event else "alpaca_reconciliation",
+            "source": "alpaca_trade_update" if event else "callback_cache.order",
             "commissionReport": {
                 "execId": str(execution_id).strip() if execution_id else None,
                 "commission": 0.0,
@@ -217,25 +204,6 @@ def map_trade_update(
             if event in {"fill", "partial_fill"}
             else None,
         },
-    )
-
-
-def map_fill_activity(activity: Any, order: Any | None = None) -> TradeUpdate:
-    source = order or {
-        "id": value(activity, "order_id"),
-        "symbol": value(activity, "symbol"),
-        "qty": value(activity, "qty"),
-        "filled_qty": value(activity, "qty"),
-        "filled_avg_price": value(activity, "price"),
-        "status": "filled",
-    }
-    return map_trade_update(
-        source,
-        event="fill",
-        execution_id=execution_id(value(activity, "id")),
-        event_time=value(activity, "transaction_time") or value(activity, "date"),
-        last_fill_price=value(activity, "price"),
-        last_fill_quantity=value(activity, "qty"),
     )
 
 

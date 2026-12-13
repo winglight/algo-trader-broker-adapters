@@ -7,7 +7,6 @@ import pytest
 from algo_trader_broker_adapter_alpaca_paper.mapping import (
     asset_is_active,
     broker_status,
-    map_fill_activity,
     map_trade_update,
 )
 
@@ -83,34 +82,3 @@ def test_trade_update_preserves_uuid_client_id_and_utc() -> None:
         "currency": "USD",
         "priceMultiplier": 1.0,
     }
-
-
-def test_fill_activity_uses_stable_activity_id() -> None:
-    update = map_fill_activity(
-        {
-            "id": "fill-activity-uuid",
-            "order_id": "order-uuid",
-            "symbol": "AAPL",
-            "qty": "2",
-            "price": "210.50",
-            "transaction_time": "2026-07-15T14:31:00+00:00",
-        }
-    )
-
-    assert update.adapter_execution_id == "fill-activity-uuid"
-    assert update.adapter_order_id == "order-uuid"
-
-
-def test_fill_activity_canonicalizes_composite_id_to_live_execution_id() -> None:
-    update = map_fill_activity(
-        {
-            "id": "20260715122204835::1f1e081b-a14f-44bc-a6b5-fd45d1ea5491",
-            "order_id": "order-uuid",
-            "symbol": "AAPL",
-            "qty": "1",
-            "price": "327.66",
-            "transaction_time": "2026-07-15T16:22:04+00:00",
-        }
-    )
-
-    assert update.adapter_execution_id == "1f1e081b-a14f-44bc-a6b5-fd45d1ea5491"

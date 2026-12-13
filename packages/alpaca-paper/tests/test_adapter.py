@@ -298,25 +298,29 @@ async def test_whole_share_order_is_submitted_once_with_client_identity() -> Non
 
 
 @pytest.mark.asyncio
-async def test_submit_timeout_only_reconciles_and_never_resubmits() -> None:
+async def test_submit_timeout_awaits_callback_without_query_or_resubmission() -> None:
     backend = FakeBackend()
     backend.submit_timeout = True
     backend.reconcile_order = backend.order
     adapter, _ = await connected(backend)
 
-    result = await adapter.place_stock_order(
-        StockOrderRequest(
-            symbol="AAPL",
-            side="BUY",
-            quantity=2,
-            order_type="MKT",
-            client_order_id="client-123",
+    with pytest.raises(BrokerOrderError) as error:
+        await adapter.place_stock_order(
+            StockOrderRequest(
+                symbol="AAPL",
+                side="BUY",
+                quantity=2,
+                order_type="MKT",
+                client_order_id="client-123",
+            )
         )
-    )
 
-    assert result.adapter_order_id == "order-uuid"
+    assert error.value.code == "broker_order_outcome_unknown"
+    assert await adapter.request_open_orders() == []
+    await backend.trade_handler({"event":"new", "order":backend.order})
+    assert [event.adapter_order_id for event in await adapter.request_open_orders()] == ["order-uuid"]
     assert len([call for call in backend.calls if call[0] == "submit_order"]) == 1
-    assert ("get_order_by_client_id", "client-123") in backend.calls
+    assert ("get_order_by_client_id", "client-123") not in backend.calls
 
 
 @pytest.mark.asyncio
@@ -379,13 +383,34 @@ async def test_future_options_dom_and_scanner_are_explicitly_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_uses_stable_fill_activity_id() -> None:
-    adapter, _ = await connected()
+async def test_callback_fill_history_deduplicates_and_preserves_terminal_status() -> None:
+    adapter, backend = await connected()
+    order = backend.order
+    await backend.trade_handler({"event":"new", "order":order})
+    await adapter.cancel_order(order["id"])
+    fill = {"event":"fill", "execution_id":"execution-uuid", "timestamp":"2026-07-15T14:31:00Z", "price":"201",
+        "qty":"2", "order":{**order, "status":"filled", "filled_qty":"2"}}
+    await backend.trade_handler(fill)
+    await backend.trade_handler(fill)
+    await backend.trade_handler({"event":"new", "timestamp":"2026-07-15T14:32:00Z", "order":order})
 
-    updates = await adapter.request_executions(datetime(2026, 7, 15, tzinfo=UTC))
-
-    assert updates[0].adapter_execution_id == "fill-uuid"
-    assert updates[0].adapter_order_id == "order-uuid"
+    assert await adapter.request_open_orders() == []
+    rows = await adapter.request_completed_orders()
+    assert [(row.status, row.adapter_execution_id) for row in rows] == [("Filled", None)]
+    with pytest.raises(BrokerOrderError, match="working order callback"):
+        await adapter.cancel_order(order["id"])
+    since = datetime(2026, 7, 15, tzinfo=UTC)
+    fills = await adapter.request_executions(since)
+    assert [(row.adapter_order_id, row.adapter_execution_id) for row in fills] == [("order-uuid", "execution-uuid")]
+    assert await adapter.request_executions(datetime(2026, 7, 16, tzinfo=UTC)) == []
+    interrupted_stream = backend.trade_handler
+    await adapter.reconnect()
+    await interrupted_stream(fill)
+    assert await adapter.request_executions(since) == []
+    assert await adapter.request_completed_orders() == []
+    assert adapter.capabilities().native["orderSnapshotsComplete"] is False
+    assert [call for call in backend.calls if call[0] == "cancel_order"] == [("cancel_order", "order-uuid")]
+    assert not {"get_orders", "get_fill_activities", "get_order_by_id"}.intersection(call[0] for call in backend.calls)
 
 
 @pytest.mark.asyncio

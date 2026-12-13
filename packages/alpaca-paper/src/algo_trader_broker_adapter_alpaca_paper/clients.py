@@ -101,8 +101,7 @@ class AlpacaClients:
                 )
             except asyncio.TimeoutError as exc:
                 if submission_gate is not None: submission_gate.cancel()
-                # Submission timeouts must retain the adapter's client-order-id
-                # reconciliation path; a blind retry could duplicate an order.
+                # The adapter retains an unresolved submission until its callback.
                 if operation == "submit_order":
                     raise
                 raise BrokerConnectionError(
@@ -116,12 +115,12 @@ class AlpacaClients:
                     raise  # A failed final guard is proof that no native call occurred.
                 if operation == "submit_order":
                     # A missing/malformed response or a server-side failure is
-                    # not proof of rejection. Retain the order for reconciliation.
+                    # not proof of rejection. Retain the order for its callback.
                     from alpaca.common.exceptions import APIError
                     status = exc.status_code if isinstance(exc, APIError) else None
                     rejected = isinstance(status, int) and 400 <= status < 500 and status != 408
                     raise BrokerOrderError(
-                        "Alpaca rejected the order" if rejected else "Alpaca order outcome is unknown; reconcile before retrying",
+                        "Alpaca rejected the order" if rejected else "Alpaca order outcome is unknown; await the original order callback",
                         code="broker_order_error" if rejected else "broker_order_outcome_unknown",
                         details={"operation": operation, "status_code": status},
                     ) from exc
@@ -313,88 +312,9 @@ class AlpacaClients:
                     "status_code": getattr(getattr(exc, "response", None), "status_code", None),
                 }) from None
 
-    async def get_order_by_client_id(self, client_order_id: str) -> Any | None:
-        self._load()
-        try:
-            return await self._call(
-                "get_order_by_client_id",
-                self._trading.get_order_by_client_id,
-                client_order_id,
-            )
-        except BrokerConnectionError as exc:
-            cause = exc.__cause__
-            if getattr(cause, "status_code", None) == 404:
-                return None
-            raise
-
-    async def get_order_by_id(self, order_id: str) -> Any | None:
-        self._load()
-        try:
-            return await self._call("get_order_by_id", self._trading.get_order_by_id, order_id)
-        except BrokerConnectionError as exc:
-            cause = exc.__cause__
-            if getattr(cause, "status_code", None) == 404:
-                return None
-            raise
-
     async def cancel_order(self, order_id: str) -> None:
         self._load()
         await self._call("cancel_order", self._trading.cancel_order_by_id, order_id)
-
-    async def get_orders(self, *, status: str, after: datetime | None = None) -> list[Any]:
-        self._load()
-        from alpaca.trading.enums import QueryOrderStatus
-        from alpaca.trading.requests import GetOrdersRequest
-
-        query_status = QueryOrderStatus.OPEN if status == "open" else QueryOrderStatus.CLOSED
-        request = GetOrdersRequest(status=query_status, after=after, limit=500)
-        return list(await self._call("get_orders", self._trading.get_orders, filter=request))
-
-    async def get_fill_activities(self, since: datetime) -> list[dict[str, Any]]:
-        import httpx
-
-        headers = {
-            "APCA-API-KEY-ID": self.settings.api_key_id,
-            "APCA-API-SECRET-KEY": self.settings.secret_key,
-        }
-        params: dict[str, Any] = {
-            "after": since.astimezone(UTC).isoformat(),
-            "direction": "asc",
-            "page_size": 100,
-        }
-        activities: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(
-            base_url=self.settings.trading_base_url,
-            headers=headers,
-            timeout=self.settings.request_timeout_seconds,
-        ) as client:
-            while True:
-                response = await client.get("/v2/account/activities/FILL", params=params)
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPError as exc:
-                    raise BrokerConnectionError(
-                        "Alpaca fill activity request failed",
-                        details={
-                            "operation": "get_fill_activities",
-                            "status_code": response.status_code,
-                            "request_id": response.headers.get("x-request-id"),
-                        },
-                    ) from exc
-                page = response.json()
-                if not isinstance(page, list):
-                    raise BrokerConnectionError(
-                        "Alpaca fill activity response is invalid",
-                        details={"operation": "get_fill_activities"},
-                    )
-                activities.extend(item for item in page if isinstance(item, dict))
-                if len(page) < 100:
-                    break
-                token = value(page[-1], "id")
-                if not token:
-                    break
-                params["page_token"] = str(token)
-        return activities
 
     async def get_option_activity_page(self, request) -> bytes:
         """One bounded, unfiltered native page; the Runner owns continuation.

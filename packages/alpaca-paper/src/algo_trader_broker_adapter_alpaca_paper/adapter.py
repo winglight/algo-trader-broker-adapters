@@ -36,11 +36,9 @@ from algo_trader_broker_sdk.options_events import OptionEventHandler, OptionRawE
 from .clients import AlpacaClients, duration_window
 from .errors import outcome_unknown, unsupported
 from .mapping import (
-    broker_status,
     asset_is_active,
     map_account,
     map_bar,
-    map_fill_activity,
     map_order_result,
     map_position,
     map_trade_update,
@@ -53,9 +51,9 @@ from .settings import AlpacaPaperSettings
 from ._version import VERSION
 from .raw_stream import CapturedTradeFrame, decode_native
 from .options_reads import AlpacaOptionReads
+from .stock_callbacks import StockCallbacks, WORKING
 
 
-_TERMINAL = {"Filled", "Cancelled", "Rejected", "Inactive"}
 _ORDER_TYPES = {"MKT", "LMT", "STP", "STP LMT"}
 _TIFS = {"DAY", "GTC"}
 
@@ -65,16 +63,6 @@ def _option_order(order):
             or text(value(order, "order_class")).lower() == "mleg"
             or text(value(order, "client_order_id")).startswith("atiopt_")
             or any(_option_order(leg) for leg in (value(order, "legs") or ())))
-
-
-def _legacy_activity(activity, orders):
-    order = orders.get(text(value(activity, "order_id")))
-    if _option_order(activity) or (order is not None and _option_order(order)):
-        return False
-    # A fill activity often omits asset_class. A missing order is not proof
-    # that its symbol is a stock, even if it resembles an equity ticker.
-    return (_equity_order(order) if order is not None
-            else text(value(activity, "asset_class")) == "us_equity")
 
 
 def _equity_order(order):
@@ -91,6 +79,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         self._connected_since: datetime | None = None
         self._reconnect_reason: str | None = None
         self._account_id: str | None = None
+        self._stock_callbacks = StockCallbacks()
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
         self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
         self._account_update_handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None = None
@@ -268,6 +257,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
                 "paperOnly": self._settings.paper,
                 "liveBarSizes": ["1 min"],
                 "latestPriceStream": "realtime_price",
+                "ordersSource": "trade_updates",
+                "orderSnapshotsComplete": False,
             },
         )
 
@@ -277,6 +268,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
     async def close(self) -> None:
         self._clear_option_event_handler()
         async with self._lifecycle_lock:
+            self._stock_callbacks = StockCallbacks()
             reconnect_task = self._stream_reconnect_task
             self._stream_reconnect_task = None
             if reconnect_task is not None and reconnect_task is not asyncio.current_task():
@@ -290,6 +282,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         async with self._lifecycle_lock:
             if self._connected:
                 return
+            self._stock_callbacks = StockCallbacks()
             account = await self._backend.get_account()
             self._account_id = text(value(account, "id") or value(account, "account_number"))
             await self._start_trade_updates()
@@ -301,6 +294,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
     async def disconnect(self, reason: str | None = None) -> None:
         self._clear_option_event_handler()
         async with self._lifecycle_lock:
+            self._stock_callbacks = StockCallbacks()
             self._reconnect_reason = reason
             if hasattr(self._backend, "stop_trade_updates"):
                 await self._backend.stop_trade_updates()
@@ -391,15 +385,14 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             await self._position_update_handler(positions)
         return positions
 
-    async def _handle_native_trade_update(self, payload: Any) -> None:
+    async def _handle_native_trade_update(self, payload: Any, callbacks: StockCallbacks, account: str | None) -> None:
         if isinstance(payload, CapturedTradeFrame):
             frame = payload
             try:
                 message = decode_native(frame.raw)
                 payload = message.get("data") if isinstance(message, dict) else None
                 order = payload.get("order") if isinstance(payload, dict) else None
-                legacy = (isinstance(order, dict) and order.get("asset_class") == "us_equity"
-                          and not _option_order(order))
+                legacy = isinstance(order, dict) and _equity_order(order)
             except (ValueError, UnicodeError, RecursionError):
                 payload, legacy = None, False
             if not legacy:
@@ -415,6 +408,10 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             # Never serialize an already-cast SDK model to pretend it is the
             # exact original option payload, or forward it to the stock writer.
             raise BrokerConnectionError("Option trade update requires an original native frame")
+        if not _equity_order(order):
+            raise BrokerContractError("Alpaca trade update does not identify a US equity order")
+        if value(order, 'account_id') not in {None, account}:
+            raise BrokerContractError('Alpaca trade update account differs from the connected account')
         update = map_trade_update(
             order,
             event=event or None,
@@ -429,23 +426,33 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             last_fill_quantity=value(payload, "qty"),
         )
         if event and isinstance(update.message, dict):
-            update.message['account'] = self._account_id
+            update.message['account'] = account
             update.message['cash_order'] = {field: text(value(order, field)) for field in (
                 'asset_id', 'asset_class', 'symbol', 'side', 'type', 'time_in_force', 'qty', 'limit_price',
                 'filled_qty', 'id', 'client_order_id', 'status', 'order_class')}
+            update.message['order'] = {'account': account}
+            update.message['contract'] = {'secType': 'STK', 'symbol': update.message['symbol']}
         if self._trade_update_handler is not None:
             await self._trade_update_handler(update)
-        if event in {"fill", "partial_fill"}:
-            await self._publish_account(await self._backend.get_account())
+        if callbacks is self._stock_callbacks:
+            callbacks.accept(text(value(order, 'status')).lower(), update)
+            if event in {"fill", "partial_fill"}:
+                await self._publish_account(await self._backend.get_account())
 
     async def _start_trade_updates(self) -> None:
+        callbacks, account = self._stock_callbacks, self._account_id
+
+        async def handle(payload):
+            await self._handle_native_trade_update(payload, callbacks, account)
+
         await self._backend.start_trade_updates(
-            self._handle_native_trade_update,
+            handle,
             self._handle_trade_stream_failure,
         )
 
     async def _handle_trade_stream_failure(self, exc: BaseException) -> None:
         self._clear_option_event_handler()
+        self._stock_callbacks = StockCallbacks()
         self._connected = False
         await self._notify_connection(
             "disconnected",
@@ -478,26 +485,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
                 {"reason": "trade_stream_recovered"},
             )
             return
-
-    async def request_open_orders_unchecked(self) -> list[TradeUpdate]:
-        return [map_trade_update(order) for order in await self._backend.get_orders(status="open") if _equity_order(order)]
-
-    async def request_executions_unchecked(self) -> list[TradeUpdate]:
-        since_at = datetime.now(UTC) - timedelta(
-            hours=self._settings.reconcile_lookback_hours
-        )
-        activities = await self._backend.get_fill_activities(since_at)
-        closed = await self._backend.get_orders(status="closed", after=since_at)
-        orders = {text(value(item, "id")): item for item in closed}
-        updates = [
-            map_fill_activity(item, orders.get(text(value(item, "order_id"))))
-            for item in activities
-            if _legacy_activity(item, orders)
-        ]
-        if self._trade_update_handler is not None:
-            for update in updates:
-                await self._trade_update_handler(update)
-        return updates
 
     async def get_account_summary(
         self, account: str | None = None
@@ -623,13 +610,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
                 # The backend checks after its concurrency queue, and consumes
                 # the gate in the native worker immediately before the SDK POST.
                 order = await self._backend.submit_order(native_request, submission_gate=gate)
-        except asyncio.TimeoutError:
-            try:
-                order = await self._backend.get_order_by_client_id(client_order_id)
-            except Exception as exc:
-                raise outcome_unknown(client_order_id=client_order_id) from exc
-            if order is None:
-                raise outcome_unknown(client_order_id=client_order_id)
+        except asyncio.TimeoutError as exc:
+            raise outcome_unknown(client_order_id=client_order_id) from exc
         return map_order_result(order)
 
     async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
@@ -695,17 +677,12 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         identifier = str(order_id or "").strip()
         if not identifier:
             raise BrokerOrderError("Alpaca order ID is required")
+        observed = self._stock_callbacks.orders.get(identifier)
+        if observed is None or observed[0] not in WORKING:
+            raise BrokerOrderError('Await a working order callback before cancellation', code='broker_order_outcome_unknown')
         await self._backend.cancel_order(identifier)
 
     cash_order_control_version = 1
-
-    async def read_cash_order(self, request):
-        from .cash_control import read
-        return await read(self, request)
-
-    async def cancel_cash_order_guarded(self, request, gate):
-        from .cash_control import cancel
-        return await cancel(self, request, gate)
 
     async def cancel_cash_order_from_callback(self, request, gate, evidence):
         from .cash_control import cancel_from_callback
@@ -713,16 +690,11 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
 
     async def request_open_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()
-        return await self.request_open_orders_unchecked()
+        return self._stock_callbacks.order_updates(terminal=False)
 
     async def request_completed_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()
-        since = datetime.now(UTC) - timedelta(hours=self._settings.reconcile_lookback_hours)
-        return [
-            map_trade_update(order)
-            for order in await self._backend.get_orders(status="closed", after=since)
-            if _equity_order(order)
-        ]
+        return self._stock_callbacks.order_updates(terminal=True)
 
     async def request_executions(
         self, since: datetime | str | None = None
@@ -734,11 +706,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             )
         else:
             since_at = utc_datetime(since)
-        activities = await self._backend.get_fill_activities(since_at)
-        closed = await self._backend.get_orders(status="closed", after=since_at)
-        orders = {text(value(item, "id")): item for item in closed}
-        return [map_fill_activity(item, orders.get(text(value(item, "order_id"))))
-                for item in activities if _legacy_activity(item, orders)]
+        return self._stock_callbacks.execution_updates(since_at)
 
     async def qualify_contract(self, contract: Mapping[str, Any]) -> dict[str, Any]:
         sec_type = text(contract.get("secType") or contract.get("sec_type") or "STK").upper()
