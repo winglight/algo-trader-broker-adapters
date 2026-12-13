@@ -297,7 +297,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             self._connected_since = datetime.now(UTC)
             await self._notify_connection("connected", {"adapter_id": self.adapter_id})
             await self._publish_account(account)
-            await self._publish_positions()
 
     async def disconnect(self, reason: str | None = None) -> None:
         self._clear_option_event_handler()
@@ -416,11 +415,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             # Never serialize an already-cast SDK model to pretend it is the
             # exact original option payload, or forward it to the stock writer.
             raise BrokerConnectionError("Option trade update requires an original native frame")
-        if event in {"order_cancel_rejected", "order_replace_rejected"}:
-            order_id = text(value(order, "id")).strip()
-            refreshed = await self._backend.get_order_by_id(order_id) if order_id else None
-            if refreshed is not None:
-                order = refreshed
         update = map_trade_update(
             order,
             event=event or None,
@@ -434,10 +428,14 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             last_fill_price=value(payload, "price"),
             last_fill_quantity=value(payload, "qty"),
         )
+        if event and isinstance(update.message, dict):
+            update.message['account'] = self._account_id
+            update.message['cash_order'] = {field: text(value(order, field)) for field in (
+                'asset_id', 'asset_class', 'symbol', 'side', 'type', 'time_in_force', 'qty', 'limit_price',
+                'filled_qty', 'id', 'client_order_id', 'status', 'order_class')}
         if self._trade_update_handler is not None:
             await self._trade_update_handler(update)
         if event in {"fill", "partial_fill"}:
-            await self._publish_positions()
             await self._publish_account(await self._backend.get_account())
 
     async def _start_trade_updates(self) -> None:
@@ -454,7 +452,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             {
                 "reason": "trade_stream_failed",
                 "error_type": type(exc).__name__,
-                "reconciliation_required": True,
+                "trade_stream_interrupted": True,
             },
         )
         if self._stream_reconnect_task is None or self._stream_reconnect_task.done():
@@ -469,8 +467,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             try:
                 await self._backend.stop_trade_updates()
                 await self._start_trade_updates()
-                open_updates = await self.request_open_orders_unchecked()
-                await self.request_executions_unchecked()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -479,11 +475,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             self._connected_since = datetime.now(UTC)
             await self._notify_connection(
                 "connected",
-                {"reason": "trade_stream_recovered", "reconciled": True, "options_reconciliation_required": True},
+                {"reason": "trade_stream_recovered"},
             )
-            if self._trade_update_handler is not None:
-                for update in open_updates:
-                    await self._trade_update_handler(update)
             return
 
     async def request_open_orders_unchecked(self) -> list[TradeUpdate]:
@@ -702,13 +695,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         identifier = str(order_id or "").strip()
         if not identifier:
             raise BrokerOrderError("Alpaca order ID is required")
-        try:
-            await self._backend.cancel_order(identifier)
-        except BrokerConnectionError as exc:
-            native = await self._backend.get_order_by_id(identifier)
-            if native is not None and broker_status(value(native, "status")) in _TERMINAL:
-                return
-            raise exc
+        await self._backend.cancel_order(identifier)
 
     cash_order_control_version = 1
 
@@ -719,6 +706,10 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
     async def cancel_cash_order_guarded(self, request, gate):
         from .cash_control import cancel
         return await cancel(self, request, gate)
+
+    async def cancel_cash_order_from_callback(self, request, gate, evidence):
+        from .cash_control import cancel_from_callback
+        return await cancel_from_callback(self, request, gate, evidence)
 
     async def request_open_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()

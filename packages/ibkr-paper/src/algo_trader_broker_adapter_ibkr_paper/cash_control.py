@@ -3,6 +3,7 @@
 import asyncio
 from decimal import Decimal
 from hashlib import sha256
+import json
 
 from algo_trader_broker_sdk import SubmissionGate, BrokerContractError
 from algo_trader_broker_sdk.cash_control import CashOrderQuery, CashOrderState, CashOrderEvidence
@@ -110,4 +111,40 @@ async def cancel(adapter, request, gate):
         gate.consume()
         ib.client.cancelOrder(order["orderId"], "")
         return "REQUESTED"
+    return await adapter._option_read(request, operation)
+
+
+async def cancel_from_callback(adapter, request, gate, evidence):
+    check(type(gate) is SubmissionGate and gate.retain_native is not None
+          and type(evidence) is CashOrderEvidence and evidence.state.query == request
+          and evidence.state.status == "WORKING", "Cash cancellation needs a matching working callback.")
+    callback = json.loads(evidence.raw_payload)["message"]["order"]
+
+    async def operation(ib, bound):
+        def working():
+            return [(trade.order, trade.orderStatus) for trade in ib.openTrades()
+                if trade.order.account == bound.native_account_ref == callback["account"]
+                and trade.order.orderRef == request.client_order_id
+                and trade.order.orderId == callback["orderId"]
+                and trade.order.permId == callback["permId"]
+                and trade.order.clientId == callback["clientId"] == ib.client.clientId == ib.wrapper.clientId]
+
+        matches = working()
+        check(len(matches) == 1 and matches[0][1].status in {"Submitted", "PreSubmitted"},
+              "Cash cancellation requires the working order in this native session.")
+        order = matches[0][0]
+        async with asyncio.timeout(adapter._qualification_timeout):
+            while not transport_ready(ib.client):
+                await asyncio.sleep(0.01)
+        await gate.prepare()
+        await gate.record_native(raw_bytes(dict(source="IB_CASH_CANCEL_CALLBACK", account=bound.native_account_ref,
+            client_id=order.clientId, order_id=order.orderId, perm_id=order.permId,
+            order_ref=order.orderRef, observation_hash=evidence.state.raw_hash)))
+        matches = working()
+        check(len(matches) == 1 and matches[0][1].status in {"Submitted", "PreSubmitted"}
+              and transport_ready(ib.client), "Working callback no longer matches the current native order.")
+        gate.consume()
+        ib.client.cancelOrder(order.orderId, "")
+        return "REQUESTED"
+
     return await adapter._option_read(request, operation)
