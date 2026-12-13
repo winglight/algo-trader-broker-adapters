@@ -54,6 +54,7 @@ class IBOptionEventStream:
         self.pending, self.task, self.failure = deque(), None, None
         self.executions = {}
         self._last_callbacks = OrderedDict()
+        self.orders = OrderedDict()
         self.closed = False
         def observe(callback):
             def captured(*args):
@@ -96,6 +97,13 @@ class IBOptionEventStream:
             # Serialize before the original wrapper may mutate the same objects.
             raw = raw_bytes(dict(kind=kind, native_account_ref=self.bound.native_account_ref,
                                  observed_at=now_wire(), **native))
+            if kind in {'openOrder', 'completedOrder', 'orderStatus'}:
+                perm_id = native['order'].get('permId')
+                if type(perm_id) is int and perm_id > 0:
+                    self.orders[str(perm_id)] = raw
+                    self.orders.move_to_end(str(perm_id))
+                    if len(self.orders) > 2048:
+                        self.orders.popitem(last=False)
             native_id = payload.get("execution", {}).get("execId") if isinstance(payload.get("execution"), dict) else None
             self.pending.append(OptionRawEvent(self.bound.scope, SOURCE, raw, native_id, delivery='PUSH'))
             if self.failure is None and (self.task is None or self.task.done()):

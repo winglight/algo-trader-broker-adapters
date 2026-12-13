@@ -10,7 +10,7 @@ from algo_trader_broker_sdk.options import (
 )
 from algo_trader_broker_sdk.options_events import OptionNativeOrderQuery, OptionRawEvent
 
-from .options_account_native import completed_orders, completion_status, executions, open_orders, raw_bytes
+from .options_account_native import completed_orders, completion_status, executions, open_orders
 from .options_events import SOURCE, STATUS, execution_revision
 from .options_reads import native_decimal, now_wire
 from .options_orders import matches_open_close
@@ -91,7 +91,7 @@ def order_state(original, row, fills, account):
         original.groups - matched, tuple(legs), residual, row["received_at"])
 
 
-async def native_snapshot(adapter, request, *, with_executions=True):
+async def native_snapshot(adapter, request):
     async def read(ib, bound):
         stream = getattr(adapter, "_option_events", None)
         check(stream is not None and stream.ib is ib and stream.bound == bound and not stream.closed and stream.failure is None,
@@ -99,8 +99,7 @@ async def native_snapshot(adapter, request, *, with_executions=True):
         async with adapter._option_account_read_lock:
             working = await open_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
             completed = await completed_orders(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-            history = (await executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
-                       if with_executions else None)
+            history = await executions(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
         await stream.flush()
         return bound, working, completed, history
     return await adapter._option_read(request, read)
@@ -123,14 +122,16 @@ def native_rows(working, completed):
 async def read_order(adapter, request):
     check(type(request) is OptionNativeOrderQuery and re.fullmatch(r"[1-9][0-9]*", request.order_id) is not None,
           "IB order lookup requires an exact permanent ID")
-    bound, working, completed, _ = await native_snapshot(adapter, request, with_executions=False)
-    matches = [row for row in native_rows(working, completed) if str(row["order"]["permId"]) == request.order_id]
-    check(len(matches) == 1, "IB order was not uniquely observed; absence never permits resubmission")
-    row = matches[0]
-    # completedOrder does not supply clientId/orderId; preserve native zeros.
-    kind = "openOrder" if row in working["orders"] else "completedOrder"
-    return OptionRawEvent(bound.scope, SOURCE, raw_bytes(dict(kind=kind, native_account_ref=bound.native_account_ref,
-        observed_at=row["received_at"], order=row["order"], contract=row["contract"], state=row["state"])), request.order_id)
+    async def read(ib, bound):
+        stream = getattr(adapter, '_option_events', None)
+        check(stream is not None and stream.ib is ib and stream.bound == bound and not stream.closed,
+              'IB order lookup requires the current durable callback sink')
+        await stream.flush()
+        raw = stream.orders.get(request.order_id)
+        check(raw is not None, 'IB order callback is unavailable; absence never permits resubmission')
+        return OptionRawEvent(bound.scope, SOURCE, raw, request.order_id, delivery='PUSH')
+
+    return await adapter._option_read(request, read)
 
 
 async def reconcile(adapter, request, *, resolve_order):

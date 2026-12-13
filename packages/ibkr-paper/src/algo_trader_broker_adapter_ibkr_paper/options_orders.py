@@ -149,7 +149,6 @@ class IBOptionOrders:
 
     async def cancel_option_order_guarded(self, request, gate, *, original):
         from algo_trader_broker_sdk.options import OptionCancelRequest, OptionCancelAcknowledgement
-        from .options_account_native import open_orders
         from .options_reconciliation import validate_order
         check(type(request) is OptionCancelRequest and type(original) is OptionExecutionRequest
               and type(gate) is SubmissionGate and gate.retain_native is not None,
@@ -160,15 +159,13 @@ class IBOptionOrders:
             stream = getattr(self, "_option_events", None)
             check(stream is not None and stream.ib is ib and stream.bound == bound and not stream.closed and stream.failure is None,
                   "IB cancellation requires a current durable event sink")
-            async with self._option_account_read_lock:
-                page = await open_orders(ib, bound.native_account_ref, timeout=self._qualification_timeout)
             await stream.flush()
-            matches = [row for row in page["orders"] if str(row["order"]["permId"]) == request.parent_order_ref]
-            check(len(matches) == 1, "IB cancel target is not a uniquely observed open order")
-            row = matches[0]
+            observed = stream.orders.get(request.parent_order_ref)
+            check(observed is not None, "IB cancel requires a retained order callback in the current connection")
+            row = json.loads(observed)
             validate_order(original, row, bound.native_account_ref)
             order = row["order"]
-            check(row["state"]["status"] in {"Submitted", "PreSubmitted", "PendingSubmit", "PendingCancel"}
+            check(row["kind"] != "completedOrder" and row["state"]["status"] in {"Submitted", "PreSubmitted", "PendingSubmit"}
                   and type(order["orderId"]) is int and order["orderId"] > 0
                   and order["clientId"] == ib.client.clientId == ib.wrapper.clientId,
                   "IB cancel needs a working order owned by this API client")
@@ -184,8 +181,9 @@ class IBOptionOrders:
                     and ib.isConnected() and self._client.connection_state_snapshot().get("connected_since") == connection
                     and ib.client.clientId == ib.wrapper.clientId == client_id
                     and bound.native_account_ref in ib.managedAccounts()
+                    and stream.orders.get(request.parent_order_ref) == observed
                     and datetime.now(timezone.utc) < timestamp(request.valid_until),
-                    "IB cancellation connection or authority changed")
+                    "IB cancellation connection, callback or authority changed")
             await wait_transport(ib.client, request)
             await gate.prepare()
             current()
