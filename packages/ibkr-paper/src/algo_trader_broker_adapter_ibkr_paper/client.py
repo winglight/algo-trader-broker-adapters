@@ -599,11 +599,9 @@ class IBAsyncClient:
                     try:
                         startup = {}
                         if 'fetchFields' in inspect.signature(ib.connectAsync).parameters:
-                            # Historical completed-order collection owns its
-                            # shared native channel and end marker. Startup's
-                            # short wait_for must not cancel that channel before
-                            # the durable recovery collector can observe it.
-                            startup['fetchFields'] = ~StartupFetch.ORDERS_COMPLETE
+                            startup['fetchFields'] = ~(
+                                StartupFetch.ORDERS_OPEN | StartupFetch.ORDERS_COMPLETE | StartupFetch.EXECUTIONS
+                            )
                         await ib.connectAsync(
                             host,
                             self._settings.port,
@@ -2854,11 +2852,9 @@ class IBAsyncClient:
                                code="broker_order_outcome_unknown") from exc
 
     async def _copy_working_entry_limit(self, ib: IB, contract: Any, requested: Any) -> tuple[Any, Any]:
-        async with self._open_orders_lock:
-            trades = await asyncio.wait_for(ib.reqOpenOrdersAsync(), timeout=3)
-        for trade in trades or ():
+        for trade in ib.openTrades():
             existing = trade.order
-            if existing.orderId != requested.orderId:
+            if existing.orderId != requested.orderId or existing.clientId != ib.wrapper.clientId:
                 continue
             native = trade.contract
             if (native.secType != contract.secType or native.symbol != contract.symbol
@@ -2873,16 +2869,14 @@ class IBAsyncClient:
             modified.lmtPrice = requested.lmtPrice
             set_early_fields(modified, explicit_early_fields(requested))
             return native, modified
-        raise IBOrderError("Working entry limit could not be verified before modification")
+        raise IBOrderError("Working entry limit is absent from the current IB session cache")
 
     async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any) -> Any:
         # The broker's current order carries its original TIF, OCA/parent,
         # trigger method, session and native client identity. Only price and size change.
-        async with self._open_orders_lock:
-            trades = await asyncio.wait_for(ib.reqOpenOrdersAsync(), timeout=3)
-        for trade in trades or ():
+        for trade in ib.openTrades():
             existing = trade.order
-            if getattr(existing, "orderId", None) != requested.orderId:
+            if existing.orderId != requested.orderId or existing.clientId != ib.wrapper.clientId:
                 continue
             if (trade.contract.conId != contract.conId or existing.orderType != requested.orderType
                     or existing.action != requested.action
@@ -2896,7 +2890,7 @@ class IBAsyncClient:
                 modified.lmtPrice = requested.lmtPrice
             set_early_fields(modified, explicit_early_fields(requested))
             return modified
-        raise IBOrderError("Working stop could not be verified before modification")
+        raise IBOrderError("Working stop is absent from the current IB session cache")
 
     async def _place_order_async(self, ib: IB, contract: Any, order: Any) -> OrderResult:
         place_order_async = getattr(ib, "placeOrderAsync", None)
