@@ -297,6 +297,8 @@ class IBAsyncClient:
         self._connect_lock = asyncio.Lock()
         self._positions_lock = asyncio.Lock()
         self._open_orders_lock = asyncio.Lock()
+        self._cancel_session: IB | None = None
+        self._cancel_sent: set[int] = set()
         self._positions_request: tuple[IB, asyncio.Future] | None = None
         self._connected = asyncio.Event()
         self._client_id = settings.client_id
@@ -1620,147 +1622,53 @@ class IBAsyncClient:
         return await self._submit_order(contract, order)
 
     async def cancel_order(self, order_id: int | str) -> None:
-        """Cancel an existing order using its IB identifier."""
-
+        """Send once on the working IB session and wait for its pushed outcome."""
         try:
-            adapter_order_id = int(str(order_id))
+            identifier = int(str(order_id))
         except (TypeError, ValueError) as exc:
             raise IBOrderError("Invalid order identifier for cancellation") from exc
+        if identifier <= 0:
+            raise IBOrderError("Invalid order identifier for cancellation")
 
         async def cancel(ib: IB) -> None:
-            error_event = getattr(ib, "errorEvent", None)
-            captured: list[tuple[int | None, str]] = []
-            handler: Callable[..., None] | None = None
-            if error_event is not None:
-                def _capture(req_id: Any, code: Any, message: Any, misc: Any) -> None:
-                    try:
-                        code_int = int(code) if code is not None else None
-                    except Exception:
-                        code_int = None
-                    captured.append((code_int, str(message)))
-                try:
-                    error_event += _capture  # type: ignore[operator]
-                    handler = _capture
-                except Exception:
-                    handler = None
+            if self._cancel_session is not ib:
+                self._cancel_session = ib
+                self._cancel_sent.clear()
+            matches = [trade for trade in ib.trades()
+                if trade.order.orderId == identifier and trade.order.clientId == ib.wrapper.clientId
+                and trade.order.permId > 0]
+            if len(matches) != 1:
+                raise IBOrderError("Cancellation awaits the exact native order in this IB session")
+            trade = matches[0]
+            state = trade.orderStatus.status
+            if state in {"Cancelled", "ApiCancelled"}:
+                return
+            if state not in {"Submitted", "PreSubmitted", "PendingCancel"}:
+                raise IBOrderError("Cancellation requires a native working order")
+            outcome = asyncio.get_running_loop().create_future()
+
+            def completed(candidate):
+                if not outcome.done() and candidate is trade and candidate.orderStatus.status in {
+                        "Cancelled", "ApiCancelled", "Filled"}:
+                    outcome.set_result(candidate.orderStatus.status)
+
+            event = ib.orderStatusEvent
+            event += completed
             try:
-                cancel_by_id = getattr(ib, "cancelOrderById", None)
-                if callable(cancel_by_id):
-                    cancel_by_id(adapter_order_id)
-                else:
-                    trades: list[Any] = []
-                    open_trades = getattr(ib, "openTrades", None)
-                    if callable(open_trades):
-                        trades = list(open_trades() or [])
-                    matching_order = next(
-                        (
-                            getattr(trade, "order", None)
-                            for trade in trades
-                            if str(getattr(getattr(trade, "order", None), "orderId", ""))
-                            == str(adapter_order_id)
-                        ),
-                        None,
-                    )
-                    if matching_order is None:
-                        request_open_orders = getattr(ib, "reqOpenOrdersAsync", None)
-                        if callable(request_open_orders):
-                            trades = list(await request_open_orders() or [])
-                            matching_order = next(
-                                (
-                                    getattr(trade, "order", None)
-                                    for trade in trades
-                                    if str(
-                                        getattr(
-                                            getattr(trade, "order", None),
-                                            "orderId",
-                                            "",
-                                        )
-                                    )
-                                    == str(adapter_order_id)
-                                ),
-                                None,
-                            )
-                    if matching_order is None:
-                        raise IBOrderError(
-                            f"Open IB order {adapter_order_id} was not found for cancellation"
-                        )
-                    ib.cancelOrder(matching_order)
-                request_open_orders = getattr(ib, "reqOpenOrdersAsync", None)
-                deadline = time.monotonic() + 8.0
-                absent_since: float | None = None
-                last_status = ""
-                while True:
-                    await asyncio.sleep(0.2)
-                    if callable(request_open_orders):
-                        open_trades = list(await request_open_orders() or [])
-                    else:
-                        current_open_trades = getattr(ib, "openTrades", None)
-                        if not callable(current_open_trades):
-                            raise IBOrderError(
-                                "IB client cannot verify cancellation because open orders are unavailable"
-                            )
-                        open_trades = list(current_open_trades() or [])
-                    matching_trade = next(
-                        (
-                            trade
-                            for trade in open_trades
-                            if str(getattr(getattr(trade, "order", None), "orderId", ""))
-                            == str(adapter_order_id)
-                        ),
-                        None,
-                    )
-                    if matching_trade is None:
-                        if absent_since is None:
-                            absent_since = time.monotonic()
-                        if time.monotonic() - absent_since >= 2.0:
-                            return
-                        if time.monotonic() >= deadline:
-                            raise IBOrderError(
-                                f"IB order {adapter_order_id} cancellation did not remain absent"
-                            )
-                        continue
-                    absent_since = None
-                    last_status = str(
-                        getattr(getattr(matching_trade, "orderStatus", None), "status", "")
-                        or ""
-                    )
-                    if last_status.strip().lower() == "filled":
-                        raise IBOrderError(
-                            f"IB order {adapter_order_id} filled before cancellation was confirmed"
-                        )
-                    if time.monotonic() >= deadline:
-                        error_summary = "; ".join(
-                            f"{code or 'unknown'}:{message}" for code, message in captured
-                        )
-                        detail = f"; IB errors: {error_summary}" if error_summary else ""
-                        raise IBOrderError(
-                            f"IB order {adapter_order_id} cancellation was not confirmed "
-                            f"(last_status={last_status or 'unknown'}){detail}"
-                        )
-            except Exception as exc:  # pragma: no cover - runtime failure
-                if isinstance(exc, IBOrderError):
-                    raise
-                raise IBOrderError("Failed to cancel order") from exc
+                # Send through the wire port so ib_async cannot synthesize a
+                # local cancellation event before IB reports the terminal state.
+                if state != "PendingCancel" and trade.order.permId not in self._cancel_sent:
+                    self._cancel_sent.add(trade.order.permId)
+                    ib.client.cancelOrder(identifier, "")
+                async with asyncio.timeout(8):
+                    terminal = await outcome
+                if terminal == "Filled":
+                    raise IBOrderError("IB order filled while cancellation was pending")
+            except TimeoutError as exc:
+                raise IBOrderError("IB cancellation awaits its broker callback",
+                                   code="broker_order_outcome_unknown") from exc
             finally:
-                if handler is not None and error_event is not None:
-                    try:
-                        error_event -= handler  # type: ignore[operator]
-                    except Exception:
-                        pass
-                if captured:
-                    try:
-                        LOGGER.warning(
-                            "IB cancellation emitted error events",
-                            extra={
-                                "event": "ib.cancel.error",
-                                "payload": {
-                                    "order_id": adapter_order_id,
-                                    "errors": [{"code": code, "message": msg} for code, msg in captured],
-                                },
-                            },
-                        )
-                    except Exception:
-                        pass
+                event -= completed
 
         await self._run_with_ib_async(cancel)
 

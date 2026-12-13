@@ -530,6 +530,10 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         from .cash_control import cancel
         return await cancel(self, request, gate)
 
+    async def cancel_cash_order_from_callback(self, request, gate, evidence):
+        from .cash_control import cancel_from_callback
+        return await cancel_from_callback(self, request, gate, evidence)
+
     async def request_open_orders(self) -> list[TradeUpdate]:
         return await self._client.request_open_orders()
 

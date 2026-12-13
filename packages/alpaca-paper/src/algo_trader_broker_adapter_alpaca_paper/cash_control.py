@@ -58,3 +58,18 @@ async def cancel(adapter, request, gate):
         observation_hash=evidence.state.raw_hash), sort_keys=True, separators=(",", ":")).encode()
     return await adapter._backend.cancel_order_raw(evidence.state.broker_order_id,
         submission_gate=gate, native_preparation=prepared)
+
+
+async def cancel_from_callback(adapter, request, gate, evidence):
+    check(type(gate) is SubmissionGate and gate.retain_native is not None
+          and type(evidence) is CashOrderEvidence and evidence.state.query == request
+          and evidence.state.status == 'WORKING', 'Cash cancellation needs a matching working callback.')
+    bound, _, _ = await adapter._option_bound(request)
+    native = json.loads(evidence.raw_payload)['message']
+    check(native['account'] == bound.native_account_ref and native['cash_order']['id'] == evidence.state.broker_order_id,
+          'Cash callback belongs to another account or order.')
+    prepared = json.dumps(dict(source='ALPACA_CASH_CANCEL_CALLBACK', method='DELETE',
+        order_id=evidence.state.broker_order_id, client_order_id=request.client_order_id,
+        observation_hash=evidence.state.raw_hash), sort_keys=True, separators=(',', ':')).encode()
+    return await adapter._backend.cancel_order_raw(evidence.state.broker_order_id,
+        submission_gate=gate, native_preparation=prepared)
