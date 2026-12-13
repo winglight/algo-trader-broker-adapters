@@ -11,7 +11,7 @@ from algo_trader_broker_adapter_ibkr_paper.native_requests import start_request
 
 
 @pytest.mark.asyncio
-async def test_connection_startup_preserves_other_native_reads_but_completed_channel_has_one_owner():
+async def test_connection_startup_preserves_account_reads_without_order_downloads():
     from ib_async import StartupFetch
     from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
     observed = []
@@ -22,9 +22,10 @@ async def test_connection_startup_preserves_other_native_reads_but_completed_cha
     native = Native()
     client._ib_factory = lambda: native
     await client.connect()
-    assert observed == [~StartupFetch.ORDERS_COMPLETE]
-    assert not observed[0] & StartupFetch.ORDERS_COMPLETE
-    assert all(observed[0] & flag for flag in StartupFetch if flag != StartupFetch.ORDERS_COMPLETE)
+    order_reads = StartupFetch.ORDERS_OPEN | StartupFetch.ORDERS_COMPLETE | StartupFetch.EXECUTIONS
+    assert observed == [~order_reads]
+    assert not observed[0] & order_reads
+    assert observed[0] & StartupFetch.ACCOUNT_UPDATES
 
 
 @pytest.mark.asyncio

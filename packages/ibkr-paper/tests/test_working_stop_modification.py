@@ -20,7 +20,8 @@ def test_stop_modification_copies_native_fields_and_preserves_identity():
         existing = StopOrder("BUY", 2, 105, orderId=89, account="DU1", tif="GTC", permId=42,
                              parentId=13, ocaGroup="bracket-13", outsideRth=True, triggerMethod=4)
         trade = SimpleNamespace(order=existing, contract=contract, orderStatus=SimpleNamespace(status="PreSubmitted"))
-        ib = SimpleNamespace(reqOpenOrdersAsync=AsyncMock(return_value=[trade]))
+        ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=existing.clientId),
+                             reqOpenOrdersAsync=AsyncMock())
         request = StopOrder("BUY", 3, 105.75, orderId=89, account="DU1")
         modified = await adapter._copy_working_stop(ib, contract, request)
         assert (modified.auxPrice, modified.totalQuantity) == (105.75, 3)
@@ -32,6 +33,7 @@ def test_stop_modification_copies_native_fields_and_preserves_identity():
         trade.orderStatus.status = "Filled"
         with pytest.raises(IBOrderError):
             await adapter._copy_working_stop(ib, contract, request)
+        ib.reqOpenOrdersAsync.assert_not_awaited()
 
     asyncio.run(scenario())
 
@@ -80,7 +82,8 @@ async def test_entry_limit_amends_only_price_on_the_exact_working_order():
     existing = LimitOrder("BUY", 2, 100, orderId=89, account="DU1", tif="GTC", permId=42,
                           orderRef="copilot-entry", openClose="O", outsideRth=True)
     trade = SimpleNamespace(order=existing, contract=contract, orderStatus=SimpleNamespace(status="Submitted"))
-    ib = SimpleNamespace(reqOpenOrdersAsync=AsyncMock(return_value=[trade]))
+    ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=existing.clientId),
+                         reqOpenOrdersAsync=AsyncMock())
     request = LimitOrder("BUY", 2, 99.75, orderId=89, account="DU1", orderRef="copilot-entry", openClose="O")
     native, amended = await adapter._copy_working_entry_limit(ib, contract, request)
     assert native is contract and amended.lmtPrice == 99.75 and existing.lmtPrice == 100
@@ -90,6 +93,7 @@ async def test_entry_limit_amends_only_price_on_the_exact_working_order():
     request.orderRef = "other-order"
     with pytest.raises(IBOrderError):
         await adapter._copy_working_entry_limit(ib, contract, request)
+    ib.reqOpenOrdersAsync.assert_not_awaited()
     request.orderRef = existing.orderRef
     trade.orderStatus.status = "Filled"
     with pytest.raises(IBOrderError):
