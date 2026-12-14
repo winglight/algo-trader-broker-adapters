@@ -45,6 +45,7 @@ from .mapping import (
     legacy_fill_update,
     legacy_positions,
     legacy_trade_update,
+    order_status,
     order_update,
     timestamp,
 )
@@ -644,17 +645,14 @@ class CCXTCryptoAdapter:
             )
         except Exception as exc:
             if self._mutation_outcome_is_unknown(exc):
-                order = await self._client.fetch_order_by_client_id(native_client_id, symbol)
-                if order is None:
-                    raise self._unknown_order_outcome(
-                        operation="place_order", client_order_id=full_client_id
-                    ) from None
-            else:
-                raise order_error(
-                    "OKX Demo rejected the order request",
-                    code="provider_order_error",
-                    details={"error_type": type(exc).__name__},
-                ) from exc
+                raise self._unknown_order_outcome(
+                    operation="place_order", client_order_id=full_client_id
+                ) from None
+            raise order_error(
+                "OKX Demo rejected the order request",
+                code="provider_order_error",
+                details={"error_type": type(exc).__name__},
+            ) from exc
         result = order_update(
             order,
             execution_target_id=self._settings.execution_target_id,
@@ -693,28 +691,24 @@ class CCXTCryptoAdapter:
         if not command_id:
             raise order_error("commandId is required", code="command_id_required")
         try:
-            await self._client.cancel_order(order_id, symbol)
-            order = await self._client.fetch_order(order_id, symbol)
+            order = await self._client.cancel_order(order_id, symbol)
         except Exception as exc:
-            if not self._mutation_outcome_is_unknown(exc):
-                raise order_error(
-                    "OKX Demo rejected the cancel request",
-                    code="provider_cancel_error",
-                    details={"error_type": type(exc).__name__},
-                ) from exc
-            try:
-                order = await self._client.fetch_order(order_id, symbol)
-            except Exception:  # noqa: BLE001 - provider failure preserves UNKNOWN outcome
-                raise self._unknown_order_outcome(
-                    operation="cancel_order", client_order_id=order_id
-                ) from None
+            if self._mutation_outcome_is_unknown(exc):
+                raise self._unknown_order_outcome(operation="cancel_order", client_order_id=order_id) from None
+            raise order_error(
+                "OKX Demo rejected the cancel request",
+                code="provider_cancel_error",
+                details={"error_type": type(exc).__name__},
+            ) from exc
+        if order_status(order) not in {"CANCELLED", "FILLED", "EXPIRED"}:
+            raise self._unknown_order_outcome(operation="cancel_order_acknowledgement", client_order_id=order_id)
+        order = {**order, "symbol": order.get("symbol") or symbol}
+        update = order_update(order, execution_target_id=target, command_id=command_id)
+        if update["identity"]["brokerOrderId"] != order_id or update["instrumentId"] != instrument:
+            raise self._unknown_order_outcome(operation="cancel_order_identity", client_order_id=order_id)
         self._order_symbols[order_id] = symbol
         self._reconciler.record_order(order)
-        return order_update(
-            order,
-            execution_target_id=self._settings.execution_target_id,
-            command_id=command_id,
-        )
+        return update
 
     @staticmethod
     def _mutation_outcome_is_unknown(exc: Exception) -> bool:

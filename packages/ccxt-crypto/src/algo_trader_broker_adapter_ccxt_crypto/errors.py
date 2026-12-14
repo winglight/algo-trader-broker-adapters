@@ -26,11 +26,11 @@ def order_error(
 
 def unknown_outcome(*, client_order_id: str) -> BrokerOrderError:
     return order_error(
-        "OKX Demo order outcome is unknown; reconciliation is required",
+        "OKX Demo order outcome is unknown; await the original provider callback",
         code="order_outcome_unknown",
         details={
             "client_order_id": client_order_id,
-            "reconciliation_required": True,
+            "callback_required": True,
             "retry_allowed": False,
         },
     )

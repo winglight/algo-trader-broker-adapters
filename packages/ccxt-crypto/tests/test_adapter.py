@@ -588,10 +588,9 @@ async def test_limit_order_quantizes_and_rejects_native_parameters() -> None:
 
 
 @pytest.mark.asyncio
-async def test_timeout_reconciles_once_and_never_resubmits() -> None:
+async def test_timeout_never_downloads_results_or_resubmits() -> None:
     backend = FakeClient()
     backend.create_timeout = True
-    backend.reconciled_order = ORDER
     adapter = CCXTCryptoAdapter(
         settings(
             api_key="key",
@@ -601,9 +600,12 @@ async def test_timeout_reconciles_once_and_never_resubmits() -> None:
         backend=backend,
     )
     await adapter.start()
-    result = await adapter.place_order_v2(order_payload())
-    assert result["identity"]["brokerOrderId"] == "10001"
-    assert len([name for name, _ in backend.calls if name == "create_order"]) == 1
+    with pytest.raises(BrokerOrderError) as exc:
+        await adapter.place_order_v2(order_payload())
+    assert exc.value.code == "order_outcome_unknown"
+    assert exc.value.details["callback_required"] is True
+    assert [name for name, _ in backend.calls].count("create_order") == 1
+    assert not any(name.startswith("fetch_order") for name, _ in backend.calls)
     await adapter.close()
 
 
@@ -632,10 +634,11 @@ async def test_unresolved_timeout_is_unknown_and_suppresses_retry(caplog) -> Non
 
 
 @pytest.mark.asyncio
-async def test_unresolved_cancel_timeout_is_unknown_and_never_retried() -> None:
+@pytest.mark.parametrize('timed_out', [False, True])
+async def test_cancel_waits_for_terminal_callback_without_downloading_order(timed_out) -> None:
     backend = FakeClient()
-    backend.cancel_timeout = True
-    backend.fetch_order_fails = True
+    backend.cancel_timeout = timed_out
+    backend.fetch_order = AsyncMock(side_effect=AssertionError('No order downloads'))
     adapter = CCXTCryptoAdapter(
         settings(
             api_key="key",
@@ -655,7 +658,8 @@ async def test_unresolved_cancel_timeout_is_unknown_and_never_retried() -> None:
             }
         )
     assert exc.value.code == "order_outcome_unknown"
-    assert len([name for name, _ in backend.calls if name == "cancel_order"]) == 1
+    assert [name for name, _ in backend.calls].count("cancel_order") == 1
+    backend.fetch_order.assert_not_awaited()
     await adapter.close()
 
 

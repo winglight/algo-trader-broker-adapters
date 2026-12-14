@@ -343,24 +343,6 @@ class OKXDemoClient:
     async def cancel_order(self, order_id: str, symbol: str) -> Mapping[str, Any]:
         return await self._call("cancel_order", order_id, symbol, {"tdMode": "cash"})
 
-    async def fetch_order(self, order_id: str, symbol: str) -> Mapping[str, Any]:
-        return await self._read("fetch_order", order_id, symbol)
-
-    async def fetch_order_by_client_id(
-        self, client_order_id: str, symbol: str
-    ) -> Mapping[str, Any] | None:
-        open_orders = await self.fetch_open_orders(symbol)
-        closed_orders = await self.fetch_closed_orders(symbol)
-        for order in [*open_orders, *closed_orders]:
-            value = str(
-                order.get("clientOrderId")
-                or (order.get("info") or {}).get("clOrdId")
-                or ""
-            )
-            if value == client_order_id:
-                return order
-        return None
-
     async def fetch_open_orders(self, symbol: str) -> list[Mapping[str, Any]]:
         return list(await self._read("fetch_open_orders", symbol))
 

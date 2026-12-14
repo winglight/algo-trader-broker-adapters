@@ -904,3 +904,29 @@ async def test_cancel_is_target_and_instrument_scoped() -> None:
     )
     assert result["status"] == "CANCELLED"
     assert backend.cancelled == [("order-1", "BTC/USDT:USDT")]
+
+
+@pytest.mark.asyncio
+async def test_private_mutation_outcomes_never_download_order_results() -> None:
+    adapter = PerpetualContext(_settings(), backend=FakeBackend())
+    await adapter.connect()
+    adapter._client.create_order = AsyncMock(side_effect=BrokerConnectionError("Timed out"))
+    adapter._client.cancel_order = AsyncMock(return_value={"id": "order-1", "info": {"ordId": "order-1", "sCode": "0"}})
+    adapter._client.fetch_order = AsyncMock(side_effect=AssertionError("No order downloads"))
+    adapter._client.fetch_order_by_client_id = AsyncMock(side_effect=AssertionError("No order scans"))
+    with pytest.raises(BrokerOrderError) as unknown:
+        await adapter.place_order_v2(_order())
+    assert unknown.value.code == "order_outcome_unknown"
+    with pytest.raises(BrokerOrderError) as pending:
+        await adapter.cancel_order_v2({
+            "commandId": "cancel-ack",
+            "executionTargetId": "okx-perpetual-demo-paper-1",
+            "brokerOrderId": "order-1",
+            "instrumentId": "crypto-perpetual:BTC-USDT:USDT:OKX",
+        })
+    assert pending.value.code == "cancel_outcome_unknown"
+    adapter._client.create_order.assert_awaited_once()
+    adapter._client.cancel_order.assert_awaited_once()
+    adapter._client.fetch_order.assert_not_awaited()
+    adapter._client.fetch_order_by_client_id.assert_not_awaited()
+    await adapter.close()

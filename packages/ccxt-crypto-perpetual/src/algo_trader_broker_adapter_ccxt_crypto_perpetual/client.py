@@ -283,23 +283,6 @@ class OKXDemoPerpetualClient:
     async def cancel_order(self, order_id: str, symbol: str) -> dict[str, Any]:
         return dict(await self._call("cancel_order", order_id, symbol))
 
-    async def fetch_order(self, order_id: str, symbol: str) -> dict[str, Any]:
-        return dict(await self._read("fetch_order", order_id, symbol))
-
-    async def fetch_order_by_client_id(
-        self, client_order_id: str, symbol: str
-    ) -> dict[str, Any] | None:
-        open_orders, closed_orders = await asyncio.gather(
-            self.fetch_open_orders(symbol),
-            self.fetch_closed_orders(symbol),
-        )
-        for order in [*open_orders, *closed_orders]:
-            info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
-            value = str(order.get("clientOrderId") or info.get("clOrdId") or "")
-            if value == client_order_id:
-                return dict(order)
-        return None
-
     async def _call(self, method: str, *args: Any) -> Any:
         async with self._semaphore:
             try:

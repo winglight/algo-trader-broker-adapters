@@ -34,6 +34,7 @@ from .mapping import (
     fill,
     funding_entry,
     market_data_object,
+    order_status,
     order_update,
     position_payload,
 )
@@ -531,29 +532,24 @@ class PerpetualContext:
                 params,
             )
         except BrokerConnectionError:
-            try:
-                order = await asyncio.wait_for(
-                    self._client.fetch_order_by_client_id(native_client_order_id, symbol),
-                    timeout=10.0,
-                )
-            except Exception:
-                order = None
-            if order is None:
-                raise BrokerOrderError(
-                    "OKX Demo perpetual order outcome is unknown; reconciliation is required",
-                    code="order_outcome_unknown",
-                    details={
-                        "client_order_id": full_client_order_id,
-                        "reconciliation_required": True,
-                        "retry_allowed": False,
-                    },
-                ) from None
-        return order_update(
-            order,
+            raise BrokerOrderError(
+                "OKX Demo perpetual order outcome is unknown; await the original provider callback",
+                code="order_outcome_unknown",
+                details={"client_order_id": full_client_order_id, "callback_required": True, "retry_allowed": False},
+            ) from None
+        update = order_update(
+            {**order, "symbol": order.get("symbol") or symbol},
             execution_target_id=self._settings.execution_target_id,
             command_id=command_id,
             client_order_id=full_client_order_id,
         )
+        if not update["identity"]["brokerOrderId"]:
+            raise BrokerOrderError(
+                "OKX Demo perpetual order acknowledgement has no order ID",
+                code="order_outcome_unknown",
+                details={"client_order_id": full_client_order_id, "callback_required": True, "retry_allowed": False},
+            )
+        return update
 
     async def cancel_order_v2(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         await self.ensure_connected()
@@ -564,36 +560,26 @@ class PerpetualContext:
         symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
         if symbol is None:
             raise BrokerOrderError("Instrument is not allowlisted")
-        broker_order_id = str(_field(payload, "brokerOrderId", "broker_order_id") or "")
+        broker_order_id = str(_field(payload, "brokerOrderId", "broker_order_id") or "").strip()
+        command_id = str(_field(payload, "commandId", "command_id") or "").strip()
+        if not broker_order_id or not command_id:
+            raise BrokerOrderError("Broker order ID and command ID are required")
+        pending = BrokerOrderError(
+            "OKX Demo perpetual cancel outcome is unknown; await the original provider callback",
+            code="cancel_outcome_unknown",
+            details={"broker_order_id": broker_order_id, "callback_required": True, "retry_allowed": False},
+        )
         try:
             order = await self._client.cancel_order(broker_order_id, symbol)
         except BrokerConnectionError:
-            try:
-                order = await asyncio.wait_for(
-                    self._client.fetch_order(broker_order_id, symbol),
-                    timeout=10.0,
-                )
-            except Exception:
-                order = None
-            if order is None or str(order.get("status") or "").lower() in {
-                "open",
-                "new",
-                "live",
-            }:
-                raise BrokerOrderError(
-                    "OKX Demo perpetual cancel outcome is unknown; reconciliation is required",
-                    code="cancel_outcome_unknown",
-                    details={
-                        "broker_order_id": broker_order_id,
-                        "reconciliation_required": True,
-                        "retry_allowed": False,
-                    },
-                ) from None
-        return order_update(
-            order,
-            execution_target_id=self._settings.execution_target_id,
-            command_id=str(_field(payload, "commandId", "command_id") or ""),
-        )
+            raise pending from None
+        if order_status(order) not in {"CANCELLED", "FILLED", "EXPIRED"}:
+            raise pending
+        update = order_update({**order, "symbol": order.get("symbol") or symbol},
+            execution_target_id=target, command_id=command_id)
+        if update["identity"]["brokerOrderId"] != broker_order_id or update["instrumentId"] != instrument:
+            raise pending
+        return update
 
     async def reconcile_v2(self, *, force_runtime_validation: bool = True) -> dict[str, Any]:
         async with self._reconciliation_lock:
