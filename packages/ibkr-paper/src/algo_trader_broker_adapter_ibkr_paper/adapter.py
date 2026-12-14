@@ -11,7 +11,7 @@ from ._version import VERSION
 import asyncio
 import copy
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 
 from algo_trader_broker_sdk import (
@@ -635,6 +635,44 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
                 operation="request_contract_details",
             )
         return await self._client.request_contract_details(qualified)
+
+    async def research_history_contracts(self, contract: Mapping[str, Any]):
+        from .client import _contract_details_to_dict
+        from .research_history import contracts
+
+        native = self._build_contract(contract)
+        async def on_connection(ib):
+            return [_contract_details_to_dict(row) for row in await contracts(ib, native, self._qualification_timeout)]
+
+        return await self._client.read_options(on_connection)
+
+    async def research_history_bars(self, contract: Mapping[str, Any], *, end, duration, bar_size, what_to_show, use_rth):
+        from math import isfinite
+        from .client import _build_historical_bar, _coerce_ib_datetime
+        from .research_history import bars
+
+        native = self._build_contract(contract)
+        async def on_connection(ib):
+            rows = await bars(ib, native, end=_coerce_ib_datetime(end), duration=duration, bar_size=bar_size,
+                              what_to_show=what_to_show, use_rth=use_rth,
+                              timeout=min(self._settings.historical_timeout, 120))
+            daily = any(unit in bar_size for unit in ('day', 'week', 'month'))
+            result = []
+            for row in rows:
+                stamp = row.date
+                if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                    if not daily or not isinstance(stamp, date) or isinstance(stamp, datetime):
+                        raise BrokerContractError('IBKR historical response has no native bar timestamp')
+                values = (row.open, row.high, row.low, row.close, row.volume)
+                if any(value is None or isinstance(value, bool) or not isfinite(float(value)) for value in values):
+                    raise BrokerContractError('IBKR historical response has missing or invalid bar values')
+                bar = _build_historical_bar(row)
+                if not isinstance(stamp, datetime):
+                    bar.time = datetime.combine(stamp, datetime.min.time(), UTC)
+                result.append(bar)
+            return result
+
+        return await self._client.read_options(on_connection)
 
     async def request_session_calendar(self, contract, **kwargs):
         from .session_calendar import request_calendar
