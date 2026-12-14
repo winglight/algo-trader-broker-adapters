@@ -131,9 +131,12 @@ def fill(
     trade_id = str(trade.get("id") or info.get("tradeId") or info.get("fillId") or "").strip()
     order_id = str(trade.get("order") or info.get("ordId") or "").strip()
     fee = trade.get("fee") if isinstance(trade.get("fee"), Mapping) else {}
-    fee_cost = abs(decimal(fee.get("cost") if fee else info.get("fee")))
+    raw_fee = fee.get("cost") if fee else info.get("fillFee")
+    fee_currency = fee.get("currency") if fee else info.get("fillFeeCcy")
+    fee_cost = abs(decimal(raw_fee)) if raw_fee not in (None, "") and fee_currency else None
     event_time = timestamp(trade.get("timestamp") or info.get("fillTime") or info.get("ts"))
-    liquidity_role = str(trade.get("takerOrMaker") or "UNKNOWN").upper()
+    native_role = {"M": "MAKER", "T": "TAKER"}.get(info.get("execType"), "UNKNOWN")
+    liquidity_role = str(trade.get("takerOrMaker") or native_role).upper()
     if liquidity_role not in {"MAKER", "TAKER"}:
         liquidity_role = "UNKNOWN"
     return {
@@ -151,12 +154,22 @@ def fill(
         "side": str(trade.get("side") or info.get("side") or "BUY").upper(),
         "quantityDecimal": canonical(decimal(trade.get("amount") or info.get("fillSz"))),
         "priceDecimal": canonical(decimal(trade.get("price") or info.get("fillPx"))),
-        "feeDecimal": canonical(fee_cost),
-        "feeCurrency": str(fee.get("currency") or info.get("feeCcy") or "USDT").upper(),
+        "feeDecimal": canonical(fee_cost) if fee_cost is not None else None,
+        "feeCurrency": str(fee_currency).upper() if fee_cost is not None else None,
         "liquidityRole": liquidity_role,
         "eventTime": event_time,
         "availableAt": timestamp(),
     }
+
+
+class IncompletePositionRisk(ValueError):
+    def __init__(self, position: dict[str, Any], missing: list[str]) -> None:
+        super().__init__("Non-flat perpetual position lacks required risk fields: " + ", ".join(missing))
+        self.position = position
+
+
+def position_contracts(row: Mapping[str, Any]) -> Decimal:
+    return _signed_contracts({"info": row})
 
 
 def _signed_contracts(position: Mapping[str, Any]) -> Decimal:
@@ -179,7 +192,7 @@ def position_payload(
     entry = position.get("entryPrice") or info.get("avgPx")
     mark = position.get("markPrice") or info.get("markPx")
     liquidation = position.get("liquidationPrice") or info.get("liqPx")
-    event_time = timestamp(position.get("timestamp") or info.get("uTime"))
+    event_time = timestamp(position.get("timestamp") or info.get("pTime") or info.get("uTime"))
     broker_position = {
         "schemaVersion": "broker-position.v2",
         "accountId": account_id,
@@ -188,7 +201,7 @@ def position_payload(
         "positionGroupId": "phase5-paper" if signed else None,
         "legId": None,
         "quantityDecimal": canonical(signed),
-        "averagePriceDecimal": canonical(decimal(entry)) if signed else None,
+        "averagePriceDecimal": canonical(decimal(entry)) if signed and entry not in (None, "") else None,
         "markPriceDecimal": canonical(decimal(mark)) if mark not in (None, "") else None,
         "settlementCurrency": "USDT",
         "eventTime": event_time,
@@ -210,10 +223,7 @@ def position_payload(
         name for name, value in required_risk_fields.items() if value in (None, "")
     )
     if missing:
-        raise ValueError(
-            "Non-flat perpetual position lacks required risk fields: "
-            + ", ".join(missing)
-        )
+        raise IncompletePositionRisk(broker_position, missing)
     if str(position.get("marginMode") or info.get("mgnMode") or "").lower() != "isolated":
         raise ValueError("Perpetual position is not isolated")
     leverage = decimal(position.get("leverage") or info.get("lever"))
@@ -258,70 +268,6 @@ def position_payload(
         "reconciledAt": timestamp(),
     }
     return broker_position, risk
-
-
-def balance_payloads(
-    balance: Mapping[str, Any], *, account_id: str, execution_target_id: str
-) -> list[dict[str, Any]]:
-    total = balance.get("total") if isinstance(balance.get("total"), Mapping) else {}
-    free = balance.get("free") if isinstance(balance.get("free"), Mapping) else {}
-    used = balance.get("used") if isinstance(balance.get("used"), Mapping) else {}
-    now = timestamp()
-    values = {
-        "CASH": decimal(total.get("USDT")),
-        "EQUITY": decimal(total.get("USDT")),
-        "AVAILABLE": decimal(free.get("USDT")),
-        "MARGIN_USED": decimal(used.get("USDT")),
-    }
-    return [
-        {
-            "schemaVersion": "broker-balance.v2",
-            "accountId": account_id,
-            "executionTargetId": execution_target_id,
-            "currency": "USDT",
-            "balanceType": balance_type,
-            "amountDecimal": canonical(amount),
-            "eventTime": now,
-            "availableAt": now,
-        }
-        for balance_type, amount in values.items()
-    ]
-
-
-def funding_entry(
-    row: Mapping[str, Any],
-    *,
-    account_id: str,
-    execution_target_id: str,
-) -> dict[str, Any]:
-    info = _info(row)
-    ledger_id = str(row.get("id") or info.get("billId") or "").strip()
-    if not ledger_id:
-        raise ValueError("Funding ledger row lacks broker identity")
-    signed = row.get("signedContracts") or info.get("pos")
-    notional = row.get("markNotional") or info.get("notionalUsd")
-    rate = row.get("fundingRate") or info.get("fundingRate")
-    if signed in (None, "") or notional in (None, "") or rate in (None, ""):
-        raise ValueError("Funding ledger row cannot be associated to position evidence")
-    event_time = timestamp(row.get("timestamp") or info.get("ts"))
-    return {
-        "schemaVersion": "funding-ledger-entry.v1",
-        "fundingEntryId": f"funding:{execution_target_id}:{ledger_id}",
-        "brokerLedgerId": ledger_id,
-        "accountId": account_id,
-        "executionTargetId": execution_target_id,
-        "instrumentId": instrument_id(_symbol(row)),
-        "positionGroupId": "phase5-paper",
-        "signedContractsDecimal": canonical(decimal(signed)),
-        "markNotionalDecimal": canonical(abs(decimal(notional))),
-        "fundingRateDecimal": canonical(decimal(rate)),
-        "amountDecimal": canonical(decimal(row.get("amount") or info.get("pnl"))),
-        "currency": str(row.get("code") or info.get("ccy") or "USDT").upper(),
-        "source": "BROKER_ACTUAL",
-        "eventTime": event_time,
-        "availableAt": timestamp(),
-        "reconciledAt": timestamp(),
-    }
 
 
 def market_data_objects(

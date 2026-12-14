@@ -221,12 +221,10 @@ class CCXTCryptoAdapter:
                     "positions",
                     "position_updates",
                     "multi_account",
-                    "reconciliation_v2",
                     "position_risk_v1",
-                    "funding_ledger_v1",
                 }
                 if self._perpetual is not None
-                else {"summary", "positions", "position_updates", "reconciliation_v2"}
+                else {"summary", "positions", "position_updates"}
             ),
             supports_fractional=True,
             supports_shorting=self._perpetual is not None,
@@ -289,6 +287,7 @@ class CCXTCryptoAdapter:
                     "positionMode": "ONE_WAY",
                     "marginMode": "ISOLATED",
                     "fixedLeverage": "2",
+                    "fundingLedgerCoverage": "unavailable",
                 }
                 if self._perpetual is not None
                 else None,
@@ -460,8 +459,12 @@ class CCXTCryptoAdapter:
                             "marketDataTargetId": self._settings.perpetual_market_data_target_id,
                             "state": perpetual.get("state"),
                             "generation": perpetual.get("generation"),
-                            "reconciliationGeneration": perpetual.get("reconciliationGeneration"),
-                            "reconciliationReady": perpetual.get("reconciliationReady"),
+                            "privateObservationGeneration": perpetual.get("privateObservationGeneration"),
+                            "privateObservationsReady": perpetual.get("privateObservationsReady"),
+                            "accountObservationAgeSeconds": perpetual.get("accountObservationAgeSeconds"),
+                            "positionObservationAgeSeconds": perpetual.get("positionObservationAgeSeconds"),
+                            "orderCoverage": perpetual.get("orderCoverage"),
+                            "fundingLedgerCoverage": perpetual.get("fundingLedgerCoverage"),
                             "policyReadback": perpetual.get("policyReadback"),
                             "metadataHashes": perpetual.get("metadataHashes"),
                             "lastStreamFailure": perpetual.get("lastStreamFailure"),

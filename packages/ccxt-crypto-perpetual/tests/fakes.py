@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,6 +42,11 @@ class FakeBackend:
         self.created: list[dict[str, Any]] = []
         self.cancelled: list[tuple[str, str]] = []
         self.closed = False
+        self.private_resets = 0
+        self.private_frames = {stream: asyncio.Queue() for stream in ("orders", "positions", "balance")}
+        self.started_streams: set[str] = set()
+        self.order_ack = asyncio.Event()
+        self.order_ack.set()
 
     async def close(self) -> None:
         self.closed = True
@@ -53,7 +60,7 @@ class FakeBackend:
         return int(datetime.now(UTC).timestamp() * 1000)
 
     async def fetch_account_config(self) -> dict[str, Any]:
-        return {"acctLv": self.account_level, "posMode": "net_mode"}
+        return {"acctLv": self.account_level, "posMode": "net_mode", "uid": "demo-uid"}
 
     async def fetch_position_mode(self, symbol: str) -> dict[str, Any]:
         return {"symbol": symbol, "hedged": self.hedged}
@@ -66,65 +73,57 @@ class FakeBackend:
             "shortLeverage": self.leverage,
         }
 
-    async def fetch_balance(self) -> dict[str, Any]:
+    def __getattr__(self, name: str):
+        if name in {"fetch_balance", "fetch_positions", "fetch_open_orders", "fetch_closed_orders",
+                    "fetch_my_trades", "fetch_funding_history"}:
+            raise AssertionError(f"outbound trading-result read attempted: {name}")
+        raise AttributeError(name)
+
+    def position_row(self) -> dict[str, Any]:
         return {
-            "total": {"USDT": "1000"},
-            "free": {"USDT": "700"},
-            "used": {"USDT": "300"},
+            "instId": "BTC-USDT-SWAP", "instType": "SWAP", "posSide": "net",
+            "pos": self.position_contracts if self.position_side == "long" else "-" + self.position_contracts,
+            "avgPx": "55000", "markPx": "60000", "idxPx": "59990", "liqPx": "30000",
+            "lever": "2", "mgnMode": "isolated", "imr": "300", "mmr": "6", "mgnRatio": "0.02",
+            "tier": "okx:BTC-USDT-SWAP:tier-1", "upl": "500",
+            "uTime": int(datetime.now(UTC).timestamp() * 1000),
         }
 
-    async def fetch_positions(self, symbols: list[str]) -> list[dict[str, Any]]:
-        assert symbols == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
-        return [
-            {
-                "symbol": "BTC/USDT:USDT",
-                "contracts": self.position_contracts,
-                "side": self.position_side,
-                "entryPrice": "55000",
-                "markPrice": "60000",
-                "indexPrice": "59990",
-                "liquidationPrice": "30000",
-                "leverage": "2",
-                "marginMode": "isolated",
-                "initialMargin": "300",
-                "maintenanceMargin": "6",
-                "marginRatio": "0.02",
-                "maintenanceTierId": "okx:BTC-USDT-SWAP:tier-1",
-                "timestamp": int(datetime.now(UTC).timestamp() * 1000),
-            },
-            {
-                "symbol": "ETH/USDT:USDT",
-                "contracts": "0",
-                "side": "long",
-                "timestamp": int(datetime.now(UTC).timestamp() * 1000),
-            },
-        ]
+    def snapshot(self, stream: str, *, page=1, last=True) -> dict[str, Any]:
+        arg = {"channel": stream, "uid": "demo-uid", "instType": "SWAP"}
+        if stream == "balance":
+            arg = {"channel": "account", "uid": "demo-uid"}
+            rows = [{"details": [{"ccy": "USDT", "cashBal": "1000", "eq": "1000", "availEq": "700"}]}]
+        else:
+            rows = [self.position_row()] if self.position_contracts != "0" else []
+        return {"arg": arg, "eventType": "snapshot", "curPage": page, "lastPage": last, "data": rows}
 
-    async def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]:
-        return []
+    async def watch_private_frame(self, stream: str):
+        if stream not in self.started_streams:
+            self.started_streams.add(stream)
+            if stream != "orders" and self.private_frames[stream].empty():
+                return self.snapshot(stream)
+        frame = await self.private_frames[stream].get()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
 
-    async def fetch_closed_orders(self, symbol: str) -> list[dict[str, Any]]:
-        return []
+    async def wait_order_subscription(self):
+        await self.order_ack.wait()
 
-    async def fetch_my_trades(self, symbol: str) -> list[dict[str, Any]]:
-        return []
+    async def close_private_streams(self):
+        self.private_resets += 1
+        self.started_streams.clear()
+        self.private_frames = {stream: asyncio.Queue() for stream in self.private_frames}
 
-    async def fetch_funding_history(self, symbol: str) -> list[dict[str, Any]]:
-        if symbol != "BTC/USDT:USDT":
-            return []
-        now = int(datetime.now(UTC).timestamp() * 1000)
-        return [
-            {
-                "id": "funding-bill-1",
-                "symbol": symbol,
-                "signedContracts": "10",
-                "markNotional": "600",
-                "fundingRate": "0.0001",
-                "amount": "-0.06",
-                "code": "USDT",
-                "timestamp": now,
-            }
-        ]
+    async def watch_mark_price(self, symbol: str):
+        await asyncio.Future()
+
+    async def watch_index_price(self, symbol: str):
+        await asyncio.Future()
+
+    async def watch_funding_rate(self, symbol: str):
+        await asyncio.Future()
 
     async def fetch_funding_rate(self, symbol: str) -> dict[str, Any]:
         now = datetime.now(UTC)

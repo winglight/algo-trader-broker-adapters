@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import inspect
 import logging
 import random
 import time
+from collections import OrderedDict
 from contextlib import suppress
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
@@ -30,14 +30,16 @@ from algo_trader_broker_sdk import (
 
 from .client import OKXDemoPerpetualClient
 from .mapping import (
-    balance_payloads,
     fill,
-    funding_entry,
+    decimal,
+    IncompletePositionRisk,
     market_data_object,
     order_status,
     order_update,
+    position_contracts,
     position_payload,
 )
+from .private_state import Snapshot, push_rows, remember
 from .quantizer import PerpetualMarketRules, canonical, instrument_id, native_identifier
 from .settings import CCXTCryptoPerpetualSettings
 
@@ -49,7 +51,7 @@ _SYMBOL_BY_INSTRUMENT = {
 }
 
 # The risk domain expires funding inputs after 60 seconds. Refreshing on the
-# reconciliation interval (also 60 seconds by default) guarantees a stale-data
+# account snapshot freshness window (60 seconds by default) guarantees a stale-data
 # window while the next REST request is in flight. Keep enough headroom for a
 # bounded retry without weakening the fail-closed freshness rule.
 _FUNDING_REFRESH_INTERVAL_SECONDS = 20.0
@@ -78,14 +80,17 @@ class PerpetualContext:
         self._reconnect_reason: str | None = None
         self._generation = 0
         self._rules: dict[str, PerpetualMarketRules] = {}
-        self._snapshot: dict[str, Any] | None = None
-        self._position_risk: list[dict[str, Any]] = []
-        self._funding_ledger: list[dict[str, Any]] = []
+        self._account_uid = ""
+        self._account = Snapshot("account")
+        self._positions = Snapshot("positions")
+        self._private_ready = asyncio.Event()
+        self._private_failure: Exception | None = None
+        self._order_subscription_ready = False
+        self._orders: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._fills: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._sequence = 0
-        self._reconciliation_generation = 0
-        self._last_reconciliation_monotonic: float | None = None
-        self._reconciliation_lock = asyncio.Lock()
-        self._private_backfill_generation: int | None = None
+        self._connect_lock = asyncio.Lock()
+        self._policy_lock = asyncio.Lock()
         self._stream_tasks: list[asyncio.Task[None]] = []
         self._recovery_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -102,9 +107,6 @@ class PerpetualContext:
         self._account_update_handler: (
             Callable[[list[AccountSummaryItem]], Awaitable[None]] | None
         ) = None
-        self._reconciliation_handler: (
-            Callable[[Mapping[str, Any], int], Awaitable[None] | None] | None
-        ) = None
         self._connection_listeners: list[
             Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
         ] = []
@@ -112,44 +114,80 @@ class PerpetualContext:
 
     async def start(self) -> None:
         await self.connect()
-        self._start_streams()
 
     async def connect(self) -> None:
-        if self._connected:
-            return
-        self._closing = False
-        try:
-            await self.reconcile_v2()
-            await self._refresh_market_data_cache()
-        except Exception as exc:
-            self._state = "blocked"
-            self._reconnect_reason = f"startup_validation_failed:{type(exc).__name__}"
-            if not self._closing and (
-                self._recovery_task is None or self._recovery_task.done()
-            ):
-                self._recovery_task = asyncio.create_task(
-                    self._recover_startup(), name="ccxt-perpetual.startup-recovery"
-                )
-            raise
-        self._connected = True
+        async with self._connect_lock:
+            if self._connected:
+                return
+            self._closing = False
+            try:
+                await self._activate_streams()
+            except Exception as exc:
+                self._state = "blocked"
+                self._reconnect_reason = f"startup_validation_failed:{type(exc).__name__}"
+                if not self._closing and (
+                    self._recovery_task is None or self._recovery_task.done()
+                ):
+                    self._recovery_task = asyncio.create_task(
+                        self._recover_startup(), name="ccxt-perpetual.startup-recovery"
+                    )
+                raise
+            self._connected = True
+            self._connected_since = datetime.now(UTC)
+            await self._notify_connected()
+
+    async def _activate_streams(self) -> None:
+        async with self._policy_lock:
+            await self._validate_runtime_contract(force=True)
+        await self._refresh_market_data_cache()
         self._generation += 1
-        self._connected_since = datetime.now(UTC)
+        self._reset_private_observations()
+        generation = self._generation
+        self._start_private_streams(generation)
+        try:
+            async with asyncio.timeout(self._settings.request_timeout_ms / 1000):
+                await self._private_ready.wait()
+                if self._private_failure is not None:
+                    raise self._private_failure
+                await self._client.wait_order_subscription()
+                if generation != self._generation:
+                    raise BrokerConnectionError("OKX private connection changed during startup")
+                self._order_subscription_ready = True
+                self._validate_private_observations()
+        except (asyncio.CancelledError, Exception):
+            self._generation += 1
+            self._reset_private_observations()
+            await self._stop_streams()
+            await self._client.close_private_streams()
+            raise
+
+    async def _notify_connected(self) -> None:
+        self._start_market_streams()
         self._state = "trading_ready"
-        await self._notify_connection(
-            "connected",
-            {
-                **self.connection_diagnostics(),
-                "executionTargetId": self._settings.execution_target_id,
-                "marketDataTargetId": self._settings.market_data_target_id,
-            },
-        )
+        await self._notify_connection("connected", {
+            **self.connection_diagnostics(),
+            "executionTargetId": self._settings.execution_target_id,
+            "marketDataTargetId": self._settings.market_data_target_id,
+        })
+
+    def _reset_private_observations(self) -> None:
+        self._account = Snapshot("account")
+        self._positions = Snapshot("positions")
+        self._private_ready.clear()
+        self._private_failure = None
+        self._order_subscription_ready = False
+        for order_id in tuple(self._orders):
+            if self._orders[order_id]["status"] in {"SUBMITTED", "PARTIALLY_FILLED"}:
+                del self._orders[order_id]
 
     async def close(self) -> None:
         self._closing = True
+        self._connected = False
+        self._generation += 1
+        self._reset_private_observations()
         await self._cancel_recovery()
         await self._stop_streams()
         await self._client.close()
-        self._connected = False
         self._state = "disconnected"
 
     async def _stop_streams(self) -> None:
@@ -161,10 +199,13 @@ class PerpetualContext:
                 await task
 
     async def disconnect(self, reason: str | None = None) -> None:
+        self._connected = False
+        self._generation += 1
+        self._reset_private_observations()
         await self._cancel_recovery()
         await self._stop_streams()
+        await self._client.close_private_streams()
         self._reconnect_reason = reason
-        self._connected = False
         self._state = "disconnected"
         await self._notify_connection(
             "disconnected",
@@ -179,7 +220,6 @@ class PerpetualContext:
         await self.disconnect(reason)
         self._closing = False
         await self.connect()
-        self._start_streams()
         for factory in tuple(self._resub_tasks):
             await factory()
 
@@ -198,18 +238,18 @@ class PerpetualContext:
         )
 
     def connection_diagnostics(self) -> dict[str, Any]:
-        reconciliation_age = (
-            None
-            if self._last_reconciliation_monotonic is None
-            else max(0.0, time.monotonic() - self._last_reconciliation_monotonic)
-        )
+        account_age, position_age = self._private_ages()
+        ready = self._private_observations_ready()
         return {
             "adapter_id": self.adapter_id,
             "state": self._state,
             "generation": self._generation,
-            "reconciliationGeneration": self._reconciliation_generation,
-            "reconciliationReady": self._snapshot is not None,
-            "reconciliationAgeSeconds": reconciliation_age,
+            "privateObservationGeneration": self._generation,
+            "privateObservationsReady": ready,
+            "accountObservationAgeSeconds": account_age,
+            "positionObservationAgeSeconds": position_age,
+            "orderCoverage": "callbacks_only",
+            "fundingLedgerCoverage": "unavailable",
             "metadataHashes": dict(self._market_metadata_hashes),
             "policyReadback": dict(self._policy_readback),
             "lastStreamFailure": dict(self._last_stream_failure),
@@ -280,7 +320,11 @@ class PerpetualContext:
         )
         account_config = policy_reads[0]
         account_level = str(account_config.get("acctLv") or "")
-        account_mode_matches = account_level in {"2", "3"}
+        account_mode_matches = account_level in {"2", "3"} and account_config.get("posMode") == "net_mode"
+        uid = str(account_config.get("uid") or "")
+        if not uid or (self._account_uid and self._account_uid != uid):
+            raise BrokerConnectionError("OKX perpetual configured account identity is missing or changed")
+        self._account_uid = uid
         skew = int(policy_reads[1])
         if skew > self._settings.clock_skew_block_ms:
             raise BrokerConnectionError(
@@ -462,7 +506,19 @@ class PerpetualContext:
         target = str(_field(payload, "executionTargetId", "execution_target_id") or "")
         if target != self._settings.execution_target_id:
             raise BrokerOrderError("Execution target mismatch", code="execution_target_mismatch")
-        await self.native_snapshot()
+        generation = self._generation
+        try:
+            async with self._policy_lock:
+                await self._validate_runtime_contract(force=False)
+        except Exception as exc:
+            await self._stream_failed("execution_policy", exc)
+            raise
+        if generation != self._generation:
+            raise BrokerOrderError("OKX private connection changed during order validation")
+        self._validate_private_observations()
+        positions, position_risk = self._position_observations()
+        if position_risk is None:
+            raise BrokerOrderError("OKX position risk fields are incomplete", code="position_risk_unknown")
         instrument = str(_field(payload, "instrumentId", "instrument_id") or "")
         symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
         if symbol is None or symbol not in self._rules:
@@ -489,7 +545,7 @@ class PerpetualContext:
             current = next(
                 (
                     item
-                    for item in (self._snapshot or {}).get("positions", [])
+                    for item in positions
                     if item.get("instrumentId") == instrument
                 ),
                 None,
@@ -581,171 +637,76 @@ class PerpetualContext:
             raise pending
         return update
 
-    async def reconcile_v2(self, *, force_runtime_validation: bool = True) -> dict[str, Any]:
-        async with self._reconciliation_lock:
-            return await self._reconcile_v2_unlocked(
-                force_runtime_validation=force_runtime_validation
-            )
-
-    async def _reconcile_if_due(self) -> bool:
-        """Coalesce websocket bursts into at most one provider fan-out per interval."""
-
-        async with self._reconciliation_lock:
-            if (
-                self._last_reconciliation_monotonic is not None
-                and time.monotonic() - self._last_reconciliation_monotonic
-                < self._settings.reconcile_interval_seconds
-            ):
-                return False
-            await self._reconcile_v2_unlocked(force_runtime_validation=False)
-            return True
-
-    async def _reconcile_v2_unlocked(self, *, force_runtime_validation: bool) -> dict[str, Any]:
-        try:
-            await self._validate_runtime_contract(force=force_runtime_validation)
-        except Exception:
-            self._state = "blocked"
-            raise
-        balance, positions = await asyncio.gather(
-            self._client.fetch_balance(),
-            self._client.fetch_positions(list(self._settings.allowed_symbols)),
+    def _private_ages(self) -> tuple[float | None, float | None]:
+        now = time.monotonic()
+        return (
+            None if self._account.observed_at is None else max(0.0, now - self._account.observed_at),
+            None if self._positions.observed_at is None else max(0.0, now - self._positions.observed_at),
         )
-        mapped_positions: list[dict[str, Any]] = []
-        position_risk: list[dict[str, Any]] = []
-        for row in positions:
-            symbol = str(row.get("symbol") or "")
-            if symbol not in self._rules:
-                if row.get("contracts") not in (None, 0, "0"):
-                    raise BrokerConnectionError("Unexpected non-flat perpetual position")
-                continue
-            mapped, risk = position_payload(
-                row,
-                rules=self._rules[symbol],
-                account_id=self._settings.account_id,
-                execution_target_id=self._settings.execution_target_id,
-            )
-            # OKX may alternate between omitting a closed position and returning
-            # the same position with zero contracts. Both representations are
-            # the same flat account state and must reconcile identically.
-            if risk is None:
-                continue
-            mapped_positions.append(mapped)
-            position_risk.append(risk)
-        orders: dict[str, Mapping[str, Any]] = {}
-        trades: dict[str, Mapping[str, Any]] = {}
-        funding_rows: dict[str, Mapping[str, Any]] = {}
-        reads = await asyncio.gather(
-            *(
-                coroutine
-                for symbol in self._settings.allowed_symbols
-                for coroutine in (
-                    self._client.fetch_open_orders(symbol),
-                    self._client.fetch_closed_orders(symbol),
-                    self._client.fetch_my_trades(symbol),
-                    self._client.fetch_funding_history(symbol),
-                )
-            )
+
+    def _private_observations_ready(self) -> bool:
+        maximum_age = self._settings.reconcile_interval_seconds * 2
+        return (
+            self._order_subscription_ready
+            and self._account.ready
+            and self._positions.ready
+            and all(age is not None and age <= maximum_age for age in self._private_ages())
         )
-        for offset, symbol in enumerate(self._settings.allowed_symbols):
-            open_rows, closed_rows, trade_rows, funding_history = reads[offset * 4 : offset * 4 + 4]
-            for row in [*open_rows, *closed_rows]:
-                order_id = str(row.get("id") or "")
-                if order_id:
-                    orders[order_id] = row
-            for row in trade_rows:
-                trade_id = str(row.get("id") or "")
-                if trade_id:
-                    trades[trade_id] = row
-            for row in funding_history:
-                row_id = str(row.get("id") or "")
-                if row_id:
-                    funding_rows[row_id] = row
-        self._position_risk = position_risk
-        self._funding_ledger = [
-            funding_entry(
-                row,
-                account_id=self._settings.account_id,
-                execution_target_id=self._settings.execution_target_id,
-            )
-            for _, row in sorted(funding_rows.items())
-        ]
-        snapshot = {
-            "schemaVersion": "broker-reconciliation.v1",
-            "executionTargetId": self._settings.execution_target_id,
-            "orderUpdates": [
-                order_update(row, execution_target_id=self._settings.execution_target_id)
-                for _, row in sorted(orders.items())
-            ],
-            "fills": [
-                fill(row, execution_target_id=self._settings.execution_target_id)
-                for _, row in sorted(trades.items())
-            ],
-            "positions": mapped_positions,
-            "balances": balance_payloads(
-                balance,
-                account_id=self._settings.account_id,
-                execution_target_id=self._settings.execution_target_id,
-            ),
-        }
-        self._snapshot = snapshot
-        self._last_reconciliation_monotonic = time.monotonic()
-        self._reconciliation_generation += 1
-        if self._reconciliation_handler is not None:
-            maybe = self._reconciliation_handler(snapshot, self._reconciliation_generation)
-            if inspect.isawaitable(maybe):
-                await maybe
-        return snapshot
 
-    async def native_snapshot(self) -> dict[str, Any]:
-        """Refresh a stale native receipt on demand, sharing the provider read."""
-        try:
-            return self.cached_reconciliation_v2()
-        except BrokerConnectionError:
-            await self.ensure_connected()
-            await self._reconcile_if_due()
-            return self.cached_reconciliation_v2()
+    def _validate_private_observations(self) -> None:
+        if not self._private_observations_ready():
+            raise BrokerConnectionError("OKX private account observations are incomplete or stale")
 
-    def cached_reconciliation_v2(self) -> dict[str, Any]:
-        """Return the authoritative snapshot without starting provider I/O."""
-
-        if not self._connected:
-            raise BrokerConnectionError("Perpetual context is disconnected")
-        if self._snapshot is None or self._last_reconciliation_monotonic is None:
-            raise BrokerConnectionError("Perpetual reconciliation snapshot is unavailable")
-        age = time.monotonic() - self._last_reconciliation_monotonic
-        maximum_age = float(self._settings.reconcile_interval_seconds * 2)
-        if age > maximum_age:
-            raise BrokerConnectionError(
-                "Perpetual reconciliation snapshot is stale",
-                details={"age_seconds": round(age, 3), "maximum_age_seconds": maximum_age},
-            )
-        return copy.deepcopy(self._snapshot)
+    def _position_observations(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        positions, risks = [], []
+        complete_risk = True
+        rules_by_id = {rule.native_instrument_id: rule for rule in self._rules.values()}
+        for row in self._positions.rows.values():
+            if not position_contracts(row):
+                continue
+            rules = rules_by_id[row["instId"]]
+            observation = {"info": row}
+            try:
+                position, risk = position_payload(observation, rules=rules,
+                    account_id=self._settings.account_id, execution_target_id=self._settings.execution_target_id)
+            except IncompletePositionRisk as exc:
+                position, risk = exc.position, None
+                complete_risk = False
+            positions.append(position)
+            if risk is not None:
+                risks.append(risk)
+        return positions, risks if complete_risk else None
 
     async def position_risk_v1(self) -> list[dict[str, Any]]:
         await self.ensure_connected()
-        return list(self._position_risk)
+        self._validate_private_observations()
+        _, risk = self._position_observations()
+        if risk is None:
+            raise BrokerConnectionError("OKX position risk fields are incomplete")
+        return risk
 
     async def funding_ledger_v1(self) -> list[dict[str, Any]]:
         await self.ensure_connected()
-        return list(self._funding_ledger)
+        raise BrokerCapabilityError(
+            "OKX private streams do not provide itemized funding receipts",
+            code="funding_ledger_unavailable",
+        )
 
-    def _start_streams(self) -> None:
-        if self._stream_tasks or self._closing:
-            return
+    def _start_private_streams(self, generation: int) -> None:
         self._stream_tasks = [
-            asyncio.create_task(self._watch_orders(), name="ccxt-perpetual.orders"),
-            asyncio.create_task(self._watch_positions(), name="ccxt-perpetual.positions"),
-            asyncio.create_task(self._watch_balance(), name="ccxt-perpetual.balance"),
-            asyncio.create_task(
-                self._market_data_heartbeat(), name="ccxt-perpetual.market-data-heartbeat"
-            ),
+            asyncio.create_task(self._watch_private(stream, generation), name=f"ccxt-perpetual.{stream}")
+            for stream in ("orders", "positions", "balance")
         ]
+    def _start_market_streams(self) -> None:
+        self._stream_tasks.append(asyncio.create_task(
+            self._market_data_heartbeat(), name="ccxt-perpetual.market-data-heartbeat"
+        ))
         for symbol in self._settings.allowed_symbols:
             task_symbol = symbol.replace("/", "-").replace(":", "-").lower()
             for object_type in ("mark", "index", "funding"):
                 self._stream_tasks.append(
                     asyncio.create_task(
-                        self._watch_market_data(symbol, object_type),
+                        self._watch_market_data(symbol, object_type, already_seeded=True),
                         name=f"ccxt-perpetual.{task_symbol}.{object_type}",
                     )
                 )
@@ -822,104 +783,114 @@ class PerpetualContext:
             raise failures[0]
         return refreshed
 
-    async def _watch_orders(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
-                rows = await self._client.watch_orders()
-                retry_delay = 1.0
-                for row in rows:
-                    if self._trade_update_handler is not None:
-                        await self._trade_update_handler(
-                            self._legacy_update(
-                                order_update(
-                                    row,
-                                    execution_target_id=self._settings.execution_target_id,
-                                )
-                            )
-                        )
-                    trade = self._client.trade_from_order(row)
-                    if trade is not None:
-                        await self._publish_trade(trade)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
+    async def _watch_private(self, stream: str, generation: int) -> None:
+        try:
+            while generation == self._generation:
+                frame = await self._client.watch_private_frame(stream)
+                if generation != self._generation:
+                    return
+                if stream == "orders":
+                    for row in push_rows(frame, "orders", self._account_uid):
+                        if generation != self._generation:
+                            return
+                        await self._accept_order(row)
                     continue
-                await self._stream_failed("orders", exc)
-                return
-
-    async def _publish_trade(self, row: Mapping[str, Any]) -> None:
-        if self._trade_update_handler is None:
-            return
-        mapped = fill(row, execution_target_id=self._settings.execution_target_id)
-        await self._trade_update_handler(
-            TradeUpdate(
-                adapter_id=self.adapter_id,
-                adapter_order_id=mapped["orderIdentity"]["brokerOrderId"],
-                adapter_execution_id=mapped["brokerExecutionId"],
-                adapter_metadata=self._trade_metadata(instrument_id=str(mapped["instrumentId"])),
-                status="FILLED",
-                last_fill_price=float(mapped["priceDecimal"]),
-                last_fill_quantity=float(mapped["quantityDecimal"]),
-                commission=float(mapped["feeDecimal"]),
-                event_time=datetime.fromisoformat(mapped["eventTime"].replace("Z", "+00:00")),
-            )
-        )
-
-    async def _watch_positions(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
-                await self._client.watch_positions(list(self._settings.allowed_symbols))
-                retry_delay = 1.0
-                await self._reconcile_if_due()
-                if self._position_update_handler is not None:
+                self._accept_account_observation(stream, frame)
+                if not (self._positions.ready and self._account.ready):
+                    continue
+                self._private_ready.set()
+                if self._state != "trading_ready":
+                    continue
+                if stream == "positions" and self._position_update_handler is not None:
                     await self._position_update_handler(await self.get_positions())
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
-                await self._stream_failed("positions", exc)
-                return
-
-    async def _watch_balance(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
-                await self._client.watch_balance()
-                retry_delay = 1.0
-                await self._reconcile_if_due()
-                if self._account_update_handler is not None:
+                if stream == "balance" and self._account_update_handler is not None:
                     await self._account_update_handler(await self.get_account_summary())
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
-                if self._websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
-                await self._stream_failed("balance", exc)
-                return
+        except Exception as exc:
+            if generation == self._generation:
+                await self._stream_failed(stream, exc)
 
-    async def _backfill_private_reset(self, exc: Exception) -> bool:
-        generation = getattr(exc, "details", {}).get("nextWebsocketGeneration")
-        if not self._connected:
-            return True
-        async with self._reconciliation_lock:
-            if generation is not None and generation == self._private_backfill_generation:
-                return True
-            try:
-                await self._reconcile_v2_unlocked(force_runtime_validation=False)
-            except Exception:
-                return False
-            self._private_backfill_generation = generation
-        return True
+    def _accept_account_observation(self, stream: str, frame: Mapping[str, Any]) -> None:
+        now = time.monotonic()
+        if stream == "balance":
+            accounts = push_rows(frame, "account", self._account_uid)
+            balances = []
+            if not accounts:
+                raise BrokerConnectionError("OKX account callback lacks its account record")
+            for account in accounts:
+                details = account.get("details")
+                if not isinstance(details, list):
+                    raise BrokerConnectionError("OKX account callback lacks currency details")
+                balances.extend(details)
+            self._account.accept(frame, balances, identity="ccy", observed_at=now)
+            usdt = self._account.rows.get("USDT")
+            if usdt is not None and any(usdt.get(field) in (None, "") for field in ("eq", "cashBal", "availEq")):
+                raise BrokerConnectionError("OKX USDT funds fields are incomplete")
+            return
+        rows = push_rows(frame, "positions", self._account_uid)
+        allowed = {rule.native_instrument_id for rule in self._rules.values()}
+        for row in rows:
+            if not row.get("instId") or row.get("pos") in (None, ""):
+                raise BrokerConnectionError("OKX position callback lacks instrument or quantity")
+            if position_contracts(row) and (
+                row["instId"] not in allowed or row.get("instType") != "SWAP"
+                or row.get("posSide") != "net" or row.get("mgnMode") != "isolated"
+                or str(row.get("lever") or "") != "2"
+            ):
+                raise BrokerConnectionError("Unexpected non-flat OKX perpetual position")
+        self._positions.accept(frame, rows, identity="instId", observed_at=now)
+
+    async def _accept_order(self, row: Mapping[str, Any]) -> None:
+        allowed = {rule.native_instrument_id for rule in self._rules.values()}
+        if row.get("instId") not in allowed:
+            return
+        if not row.get("ordId") or not row.get("uTime") or not row.get("state"):
+            raise BrokerConnectionError("OKX order callback lacks order identity, state, or time")
+        generation = self._generation
+        update = order_update({"info": row}, execution_target_id=self._settings.execution_target_id)
+        order_id = update["identity"]["brokerOrderId"]
+        previous = self._orders.get(order_id)
+        working = {"SUBMITTED", "PARTIALLY_FILLED"}
+        if previous is None or (
+            previous["eventTime"] <= update["eventTime"]
+            and (previous["status"] in working or update["status"] not in working)
+            and any(previous[key] != update[key] for key in (
+                "status", "cumulativeFilledDecimal", "remainingDecimal", "averageFillPriceDecimal",
+            ))
+        ):
+            if self._trade_update_handler is not None:
+                await self._trade_update_handler(self._legacy_update(update))
+            if generation == self._generation:
+                remember(self._orders, order_id, update)
+        if generation != self._generation:
+            return
+        trade_id = str(row.get("tradeId") or "")
+        if trade_id in {"", "-1"} or not decimal(row.get("fillSz")):
+            return
+        if row.get("fillPx") in (None, "", "0") or not row.get("fillTime") or row.get("side") not in {"buy", "sell"}:
+            raise BrokerConnectionError("OKX execution callback lacks price, side, or time")
+        mapped = fill({"info": row}, execution_target_id=self._settings.execution_target_id)
+        key = (mapped["instrumentId"], trade_id)
+        previous_fill = self._fills.get(key)
+        if previous_fill is not None and (
+            previous_fill["feeDecimal"] is not None or mapped["feeDecimal"] is None
+        ):
+            return
+        if self._trade_update_handler is not None:
+            await self._trade_update_handler(self._legacy_fill(mapped))
+        remember(self._fills, key, mapped)
+
+    def _legacy_fill(self, mapped: Mapping[str, Any]) -> TradeUpdate:
+        return TradeUpdate(
+            adapter_id=self.adapter_id,
+            adapter_order_id=mapped["orderIdentity"]["brokerOrderId"],
+            adapter_execution_id=mapped["brokerExecutionId"],
+            adapter_metadata=self._trade_metadata(instrument_id=str(mapped["instrumentId"])),
+            status="FILLED",
+            last_fill_price=float(mapped["priceDecimal"]),
+            last_fill_quantity=float(mapped["quantityDecimal"]),
+            commission=float(mapped["feeDecimal"]) if mapped["feeDecimal"] is not None else None,
+            event_time=datetime.fromisoformat(mapped["eventTime"].replace("Z", "+00:00")),
+        )
 
     def _cache_market_object(self, symbol: str, item: dict[str, Any]) -> None:
         by_type = {str(row["objectType"]): row for row in self._market_data_cache.get(symbol, [])}
@@ -930,8 +901,14 @@ class PerpetualContext:
             if object_type in by_type
         ]
 
-    async def _watch_market_data(self, symbol: str, object_type: str) -> None:
+    async def _watch_market_data(
+        self, symbol: str, object_type: str, *, already_seeded: bool = False
+    ) -> None:
         retry_delay = 1.0
+        funding_interval = min(float(self._settings.reconcile_interval_seconds),
+                               _FUNDING_REFRESH_INTERVAL_SECONDS)
+        if already_seeded and object_type == "funding":
+            await asyncio.sleep(funding_interval)
         while True:
             try:
                 if object_type == "mark":
@@ -961,12 +938,7 @@ class PerpetualContext:
                 if self._market_data_update_handler is not None:
                     await self._market_data_update_handler([item])
                 if object_type == "funding":
-                    await asyncio.sleep(
-                        min(
-                            float(self._settings.reconcile_interval_seconds),
-                            _FUNDING_REFRESH_INTERVAL_SECONDS,
-                        )
-                    )
+                    await asyncio.sleep(funding_interval)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - fail closed on stream loss
@@ -984,6 +956,10 @@ class PerpetualContext:
 
     async def _stream_failed(self, stream: str, exc: Exception) -> None:
         self._state = "blocked"
+        self._generation += 1
+        self._reset_private_observations()
+        self._private_failure = exc
+        self._private_ready.set()
         self._reconnect_reason = f"{stream}_stream_failed"
         details = getattr(exc, "details", None)
         self._last_stream_failure = {
@@ -1000,13 +976,15 @@ class PerpetualContext:
             ),
             "occurredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         }
+        if not self._connected:
+            return
         await self._notify_connection(
             "disconnected",
             {
                 "adapter_id": self.adapter_id,
                 "reason": self._reconnect_reason,
                 "error_type": type(exc).__name__,
-                "reconciliation_required": True,
+                "callback_required": True,
                 "executionTargetId": self._settings.execution_target_id,
                 "marketDataTargetId": self._settings.market_data_target_id,
             },
@@ -1023,34 +1001,18 @@ class PerpetualContext:
             delay = min(30.0, float(2 ** (attempt - 1)))
             await asyncio.sleep(delay + random.uniform(0.0, delay * 0.25))
             try:
-                await self.reconcile_v2()
-                current = asyncio.current_task()
-                stale, self._stream_tasks = self._stream_tasks, []
-                for task in stale:
-                    if task is not current and not task.done():
-                        task.cancel()
-                for task in stale:
-                    if task is not current:
-                        with suppress(asyncio.CancelledError):
-                            await task
-                self._generation += 1
-                self._start_streams()
-                self._state = "trading_ready"
+                await self._stop_streams()
+                await self._client.close_private_streams()
+                await self._activate_streams()
                 self._reconnect_reason = "stream_recovered"
-                await self._notify_connection(
-                    "connected",
-                    {
-                        **self.connection_diagnostics(),
-                        "reconciled": True,
-                        "executionTargetId": self._settings.execution_target_id,
-                        "marketDataTargetId": self._settings.market_data_target_id,
-                    },
-                )
+                await self._notify_connected()
+                for factory in tuple(self._resub_tasks):
+                    await factory()
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._reconnect_reason = f"reconciliation_failed:{type(exc).__name__}"
+                self._reconnect_reason = f"private_subscription_failed:{type(exc).__name__}"
 
     def set_trade_update_handler(
         self, handler: Callable[[TradeUpdate], Awaitable[None]] | None
@@ -1066,11 +1028,6 @@ class PerpetualContext:
         self, handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None
     ) -> None:
         self._account_update_handler = handler
-
-    def set_reconciliation_handler(
-        self, handler: Callable[[Mapping[str, Any], int], Awaitable[None] | None] | None
-    ) -> None:
-        self._reconciliation_handler = handler
 
     def set_market_data_update_handler(
         self,
@@ -1100,19 +1057,19 @@ class PerpetualContext:
 
     async def get_account_summary(self, account: str | None = None) -> list[AccountSummaryItem]:
         await self.ensure_connected()
-        balances = {row["balanceType"]: row for row in (self._snapshot or {}).get("balances", [])}
+        self._validate_private_observations()
+        _, risks = self._position_observations()
+        usdt = self._account.rows.get("USDT", {})
+        values = [
+            ("NetLiquidation", canonical(decimal(usdt.get("eq")))),
+            ("AvailableFunds", canonical(decimal(usdt.get("availEq")))),
+        ]
+        if risks is not None:
+            values.append(("InitialMargin", canonical(sum(decimal(row["initialMarginDecimal"]) for row in risks))))
         summary = [
-            AccountSummaryItem(
-                account=account or self._settings.account_id,
-                tag=tag,
-                value=str(balances.get(balance_type, {}).get("amountDecimal", "0")),
-                currency="USDT",
-            )
-            for tag, balance_type in (
-                ("NetLiquidation", "EQUITY"),
-                ("AvailableFunds", "AVAILABLE"),
-                ("InitialMargin", "MARGIN_USED"),
-            )
+            AccountSummaryItem(account=account or self._settings.account_id, tag=tag,
+                value=value, currency="USDT")
+            for tag, value in values
         ]
         summary.append(
             AccountSummaryItem(
@@ -1132,16 +1089,20 @@ class PerpetualContext:
         timeout: float = 5.0,
     ) -> dict[str, float | None]:
         del account, model_code, timeout
+        await self.ensure_connected()
+        self._validate_private_observations()
+        values = [row.get("upl") for row in self._positions.rows.values() if position_contracts(row)]
         return {
             "daily_pnl": None,
-            "unrealized_pnl": sum(
-                float(item["unrealizedPnlDecimal"]) for item in self._position_risk
-            ),
+            "unrealized_pnl": None if any(value in (None, "") for value in values)
+                else float(sum(decimal(value) for value in values)),
             "realized_pnl": None,
         }
 
     async def get_positions(self) -> list[PositionItem]:
         await self.ensure_connected()
+        self._validate_private_observations()
+        positions, _ = self._position_observations()
         return [
             PositionItem(
                 account=self._settings.account_id,
@@ -1153,7 +1114,7 @@ class PerpetualContext:
                 position=float(item["quantityDecimal"]),
                 avg_cost=float(item["averagePriceDecimal"] or 0),
             )
-            for item in (self._snapshot or {}).get("positions", [])
+            for item in positions
             if item["quantityDecimal"] != "0"
         ]
 
@@ -1161,7 +1122,7 @@ class PerpetualContext:
         await self.ensure_connected()
         return [
             self._legacy_update(item)
-            for item in (self._snapshot or {}).get("orderUpdates", [])
+            for item in self._orders.values()
             if item["status"] in {"PENDING_SUBMIT", "SUBMITTED", "PARTIALLY_FILLED"}
         ]
 
@@ -1169,27 +1130,14 @@ class PerpetualContext:
         await self.ensure_connected()
         return [
             self._legacy_update(item)
-            for item in (self._snapshot or {}).get("orderUpdates", [])
+            for item in self._orders.values()
             if item["status"] not in {"PENDING_SUBMIT", "SUBMITTED", "PARTIALLY_FILLED"}
         ]
 
     async def request_executions(self, since: Any = None) -> list[TradeUpdate]:
         del since
         await self.ensure_connected()
-        return [
-            TradeUpdate(
-                adapter_id=self.adapter_id,
-                adapter_order_id=item["orderIdentity"]["brokerOrderId"],
-                adapter_execution_id=item["brokerExecutionId"],
-                adapter_metadata=self._trade_metadata(instrument_id=str(item["instrumentId"])),
-                status="FILLED",
-                last_fill_price=float(item["priceDecimal"]),
-                last_fill_quantity=float(item["quantityDecimal"]),
-                commission=float(item["feeDecimal"]),
-                event_time=datetime.fromisoformat(item["eventTime"].replace("Z", "+00:00")),
-            )
-            for item in (self._snapshot or {}).get("fills", [])
-        ]
+        return [self._legacy_fill(item) for item in self._fills.values()]
 
     def _legacy_update(self, item: Mapping[str, Any]) -> TradeUpdate:
         return TradeUpdate(

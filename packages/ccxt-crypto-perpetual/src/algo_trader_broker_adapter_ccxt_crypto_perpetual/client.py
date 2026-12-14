@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -16,6 +17,10 @@ from .settings import CCXTCryptoPerpetualSettings
 LOGGER = logging.getLogger(__name__)
 _PROVIDER_CODE = re.compile(r'"(?:sCode|code)"\s*:\s*"([^"\\]+)"')
 _PROVIDER_MESSAGE = re.compile(r'"(?:sMsg|msg)"\s*:\s*"([^"\\]+)"')
+
+
+_PRIVATE_CHANNELS = {"orders": "orders", "positions": "positions", "balance": "account"}
+_MAX_PRIVATE_FRAMES = 512
 
 
 class OKXDemoPerpetualClient:
@@ -40,9 +45,49 @@ class OKXDemoPerpetualClient:
         }
         self._exchange = ccxtasync.okx(config)
         self._public_ws_exchange = ccxtpro.okx(config)
-        self._private_ws_exchanges = {
-            stream: ccxtpro.okx(config) for stream in ("orders", "positions", "balance")
-        }
+        self._private_frames = {stream: deque() for stream in _PRIVATE_CHANNELS}
+        self._private_overflow: set[str] = set()
+        self._orders_subscribed = asyncio.Event()
+        owner = self
+
+        class PrivateExchange(ccxtpro.okx):
+            async def watch_private_frame(self, stream):
+                channel = _PRIVATE_CHANNELS[stream]
+                await self.authenticate({})
+                args = {"channel": channel}
+                if channel != "account":
+                    args["instType"] = "SWAP"
+                request = {"op": "subscribe", "args": [args]}
+                return await self.watch(self.get_url(channel, "private"), channel, request, channel)
+
+            def handle_subscription_status(self, client, message):
+                arg = message.get("arg") or {}
+                if (owner._private_ws_exchanges["orders"] is self
+                        and arg.get("channel") == "orders" and arg.get("instType") == "SWAP"):
+                    owner._orders_subscribed.set()
+                return super().handle_subscription_status(client, message)
+
+            def handle_orders(self, client, message):
+                self._accept_private_frame(client, "orders", message)
+
+            def handle_positions(self, client, message):
+                self._accept_private_frame(client, "positions", message)
+
+            def handle_balance(self, client, message):
+                self._accept_private_frame(client, "balance", message)
+
+            def _accept_private_frame(self, client, stream, message):
+                if owner._private_ws_exchanges[stream] is not self:
+                    return
+                queue = owner._private_frames[stream]
+                if len(queue) >= _MAX_PRIVATE_FRAMES:
+                    owner._private_overflow.add(stream)
+                else:
+                    queue.append(message)
+                client.resolve(True, _PRIVATE_CHANNELS[stream])
+
+        self._private_factory = lambda: PrivateExchange(config)
+        self._private_ws_exchanges = {stream: self._private_factory() for stream in _PRIVATE_CHANNELS}
         self._exchange.set_sandbox_mode(True)
         self._public_ws_exchange.set_sandbox_mode(True)
         for websocket in self._private_ws_exchanges.values():
@@ -56,28 +101,8 @@ class OKXDemoPerpetualClient:
         )
         self._websocket_reset_locks = {boundary: asyncio.Lock() for boundary in boundaries}
         self._websocket_generations = {boundary: 0 for boundary in boundaries}
-        required_streams = (
-            "watchMarkPrice",
-            "watchOrders",
-            "watchMyTrades",
-            "watchPositions",
-            "watchBalance",
-        )
-        stream_exchange = {
-            "watchOrders": self._private_ws_exchanges["orders"],
-            "watchMyTrades": self._private_ws_exchanges["orders"],
-            "watchPositions": self._private_ws_exchanges["positions"],
-            "watchBalance": self._private_ws_exchanges["balance"],
-        }
-        missing = [
-            name
-            for name in required_streams
-            if stream_exchange.get(name, self._public_ws_exchange).has.get(name) is not True
-        ]
-        if missing:
-            raise RuntimeError(
-                "ccxt==4.5.56 lacks required OKX Pro capabilities: " + ", ".join(sorted(missing))
-            )
+        if self._public_ws_exchange.has.get("watchMarkPrice") is not True:
+            raise RuntimeError("ccxt==4.5.56 lacks OKX mark-price WebSocket support")
 
     async def close(self) -> None:
         await asyncio.gather(
@@ -162,30 +187,6 @@ class OKXDemoPerpetualClient:
             )
         )
 
-    async def fetch_balance(self) -> dict[str, Any]:
-        return dict(await self._read("fetch_balance", {"type": "swap"}))
-
-    async def fetch_positions(self, symbols: list[str]) -> list[dict[str, Any]]:
-        return list(
-            await self._read(
-                "fetch_positions",
-                symbols,
-                {"marginMode": "isolated"},
-            )
-        )
-
-    async def fetch_open_orders(self, symbol: str) -> list[dict[str, Any]]:
-        return list(await self._read("fetch_open_orders", symbol))
-
-    async def fetch_closed_orders(self, symbol: str) -> list[dict[str, Any]]:
-        return list(await self._read("fetch_closed_orders", symbol, None, 100))
-
-    async def fetch_my_trades(self, symbol: str) -> list[dict[str, Any]]:
-        return list(await self._read("fetch_my_trades", symbol, None, 100))
-
-    async def fetch_funding_history(self, symbol: str) -> list[dict[str, Any]]:
-        return list(await self._read("fetch_funding_history", symbol, None, 100))
-
     async def fetch_funding_rate(self, symbol: str) -> dict[str, Any]:
         return dict(await self._read("fetch_funding_rate", symbol))
 
@@ -221,24 +222,28 @@ class OKXDemoPerpetualClient:
     ) -> list[list[Any]]:
         return list(await self._read("fetch_ohlcv", symbol, timeframe, since, limit))
 
-    async def watch_orders(self) -> list[dict[str, Any]]:
-        return list(await self._watch("watch_orders"))
+    async def watch_private_frame(self, stream: str) -> Mapping[str, Any]:
+        queue = self._private_frames[stream]
+        if not queue:
+            await self._watch("watch_private_frame", stream, boundary=f"private_{stream}")
+        if stream in self._private_overflow or not queue:
+            raise BrokerConnectionError(f"OKX perpetual {stream} callback delivery is incomplete")
+        return queue.popleft()
 
-    async def watch_my_trades(self) -> list[dict[str, Any]]:
-        return list(await self._watch("watch_my_trades"))
+    async def wait_order_subscription(self) -> None:
+        await self._orders_subscribed.wait()
 
-    def trade_from_order(self, order: Mapping[str, Any]) -> dict[str, Any] | None:
-        info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
-        if not info.get("tradeId"):
-            return None
-        trade = self._private_ws_exchanges["orders"].order_to_trade(dict(order))
-        return dict(trade) if isinstance(trade, Mapping) else None
-
-    async def watch_positions(self, symbols: list[str]) -> list[dict[str, Any]]:
-        return list(await self._watch("watch_positions", symbols))
-
-    async def watch_balance(self) -> dict[str, Any]:
-        return dict(await self._watch("watch_balance", {"type": "swap"}))
+    async def close_private_streams(self) -> None:
+        self._orders_subscribed.clear()
+        self._private_overflow.clear()
+        retired, self._private_ws_exchanges = self._private_ws_exchanges, {}
+        for stream, queue in self._private_frames.items():
+            queue.clear()
+            websocket = self._private_factory()
+            websocket.set_sandbox_mode(True)
+            self._private_ws_exchanges[stream] = websocket
+            self._websocket_generations[f"private_{stream}"] += 1
+        await asyncio.gather(*(websocket.close() for websocket in retired.values()))
 
     async def watch_funding_rate(self, symbol: str) -> dict[str, Any]:
         return dict(await self._watch("watch_funding_rate", symbol))
@@ -352,8 +357,7 @@ class OKXDemoPerpetualClient:
                 await asyncio.sleep(float(2**attempt))
         raise AssertionError("unreachable")
 
-    async def _watch(self, method: str, *args: Any) -> Any:
-        boundary = self._websocket_boundary(method)
+    async def _watch(self, method: str, *args: Any, boundary: str = "public") -> Any:
         websocket = self._websocket_exchange(boundary)
         generations = getattr(self, "_websocket_generations", {boundary: 0})
         generation = generations[boundary]
@@ -389,16 +393,6 @@ class OKXDemoPerpetualClient:
                     )[boundary],
                 },
             ) from exc
-
-    @staticmethod
-    def _websocket_boundary(method: str) -> str:
-        if method in {"watch_orders", "watch_my_trades"}:
-            return "private_orders"
-        if method == "watch_positions":
-            return "private_positions"
-        if method == "watch_balance":
-            return "private_balance"
-        return "public"
 
     def _websocket_exchange(self, boundary: str) -> Any:
         if boundary.startswith("private_"):
