@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 
 from algo_trader_broker_sdk import (
@@ -41,7 +42,6 @@ from .mapping import (
     map_account,
     map_bar,
     map_order_result,
-    map_position,
     map_trade_update,
     number,
     text,
@@ -84,7 +84,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         self._stock_callbacks = StockCallbacks()
         self._option_callbacks = OptionCallbacks()
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
-        self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
         self._account_update_handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None = None
         self._connection_listeners: list[
             Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
@@ -224,7 +223,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             time_in_force=set(_TIFS),
             market_data_streams={"historical_bars", "realtime_price", "tick_by_tick"},
             latest_price_snapshot_assets=["STK", "ETF"],
-            account_features={"summary", "positions", "pnl", "position_updates"},
+            account_features={"summary", "pnl"},
             supports_fractional=False,
             supports_shorting=True,
             supports_replace=False,
@@ -325,7 +324,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
     def set_position_update_handler(
         self, handler: Callable[[list[PositionItem]], Awaitable[None]] | None
     ) -> None:
-        self._position_update_handler = handler
+        # Trade updates report per-symbol quantity but never a full portfolio.
+        del handler
 
     def set_account_update_handler(
         self, handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None
@@ -359,18 +359,6 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             await self._account_update_handler(items)
         return items
 
-    async def _publish_positions(self) -> list[PositionItem]:
-        native = await self._backend.get_positions()
-        account_id = self._account_id or ""
-        # The legacy position port is an equity port. Option holdings are
-        # independently retained by option_account_state; publishing OCC
-        # symbols as STK starts invalid stock subscriptions and recovery.
-        positions = [map_position(item, account_id=account_id) for item in native
-                     if text(value(item, 'asset_class')).lower() != 'us_option']
-        if self._position_update_handler is not None:
-            await self._position_update_handler(positions)
-        return positions
-
     async def _handle_native_trade_update(self, payload: Any, callbacks: StockCallbacks, account: str | None) -> None:
         if isinstance(payload, CapturedTradeFrame):
             frame = payload
@@ -398,6 +386,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             raise BrokerContractError("Alpaca trade update does not identify a US equity order")
         if value(order, 'account_id') not in {None, account}:
             raise BrokerContractError('Alpaca trade update account differs from the connected account')
+        native_timestamp = value(payload, "timestamp") or value(payload, "at")
         update = map_trade_update(
             order,
             event=event or None,
@@ -407,7 +396,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             )
             if event in {"fill", "partial_fill"}
             else None,
-            event_time=value(payload, "timestamp") or value(payload, "at"),
+            event_time=native_timestamp,
             last_fill_price=value(payload, "price"),
             last_fill_quantity=value(payload, "qty"),
         )
@@ -423,6 +412,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         if callbacks is self._stock_callbacks:
             callbacks.accept(text(value(order, 'status')).lower(), update)
             if event in {"fill", "partial_fill"}:
+                callbacks.accept_position(text(value(order, "symbol")).strip().upper(),
+                    update.event_time if native_timestamp else None, value(payload, "position_qty"))
                 await self._publish_account(await self._backend.get_account())
 
     async def _start_trade_updates(self) -> None:
@@ -509,7 +500,11 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
 
     async def get_positions(self) -> list[PositionItem]:
         await self.ensure_connected()
-        return await self._publish_positions()
+        raise unsupported("complete_stock_positions")
+
+    async def observed_stock_quantity(self, symbol: str) -> Decimal | None:
+        await self.ensure_connected()
+        return self._stock_callbacks.position_quantity(symbol.strip().upper())
 
     async def _validate_stock_order(self, request: StockOrderRequest) -> Any:
         if request.currency.strip().upper() != "USD":
@@ -557,17 +552,17 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         if not asset_is_active(asset) or not bool(value(asset, "tradable", False)):
             raise BrokerOrderError("Alpaca asset is not active and tradable")
         if request.side == "SELL" or request.position_effect == 'CLOSE':
-            current_qty = 0.0
-            for position in await self._backend.get_positions():
-                if text(value(position, "symbol")).strip().upper() == symbol:
-                    current_qty = number(value(position, "qty"))
-                    break
+            current_qty = await self.observed_stock_quantity(symbol)
+            shortable = bool(value(asset, "shortable", False))
+            if current_qty is None and (request.position_effect == "CLOSE" or not shortable):
+                raise BrokerOrderError("Alpaca has no current position quantity callback for this symbol",
+                    code="alpaca_stock_position_unobserved")
             if request.position_effect == "CLOSE" and (
                 request.side not in {'BUY','SELL'} or request.quantity > abs(current_qty)
                 or (request.side == 'BUY' and current_qty >= 0) or (request.side == 'SELL' and current_qty <= 0)
             ):
                 raise BrokerOrderError("Owned cash close exceeds the native position in its reducing direction", code="cash_close_exceeds_position")
-            if request.side == 'SELL' and request.quantity > max(0.0, current_qty) and not bool(value(asset, "shortable", False)):
+            if request.side == 'SELL' and not shortable and request.quantity > max(0, current_qty):
                 raise BrokerOrderError("Alpaca asset is not shortable")
         return asset
 

@@ -7,7 +7,7 @@ from algo_trader_broker_sdk import BrokerConnectionError
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["get_account", "get_positions", "get_stock_bars"])
+@pytest.mark.parametrize("operation", ["get_account", "get_asset", "get_stock_bars"])
 async def test_read_timeout_is_a_broker_connection_error(operation):
     client = AlpacaClients(SimpleNamespace(max_concurrency=1, request_timeout_seconds=1))
 

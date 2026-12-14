@@ -233,26 +233,46 @@ async def test_lifecycle_account_positions_and_pnl() -> None:
     adapter, backend = await connected()
 
     summary = await adapter.get_account_summary()
-    positions = await adapter.get_positions()
+    with pytest.raises(BrokerCapabilityError, match="complete_stock_positions"):
+        await adapter.get_positions()
     pnl = await adapter.get_account_pnl()
     await adapter.close()
 
     assert adapter.connection_state_snapshot().connected is False
     assert {item.tag for item in summary} >= {"NetLiquidation", "CashBalance", "BuyingPower"}
-    assert positions[0].symbol == "AAPL"
-    assert positions[0].position == 3
+    assert ("get_positions", None) not in backend.calls
     assert pnl == {"daily": 1000.0, "realized": None, "unrealized": None}
     assert ("start_trade_updates", None) in backend.calls
 
 
 @pytest.mark.asyncio
-async def test_native_option_positions_do_not_enter_the_legacy_stock_position_port():
+async def test_native_equity_position_callback_guards_closing_without_download():
     adapter, backend = await connected()
-    backend.positions.append(dict(symbol='SPY261027C00774000', qty='1', avg_entry_price='1.49', asset_class='us_option'))
+    request = StockOrderRequest(symbol="AAPL", side="SELL", quantity=2, order_type="MKT",
+        client_order_id="cash-close", position_effect="CLOSE")
+    fill = {"event":"fill", "execution_id":"first-fill", "timestamp":"2026-07-15T14:31:00Z",
+        "position_qty":"3", "order":{**backend.order, "status":"filled", "filled_qty":"2"}}
     try:
-        positions = await adapter.get_positions()
-        assert [position.symbol for position in positions] == ['AAPL']
-        assert len(backend.positions) == 2
+        with pytest.raises(BrokerOrderError, match="no current position"):
+            await adapter.place_stock_order(request)
+        assert not any(op == "submit_order" for op, _ in backend.calls)
+        await backend.trade_handler(fill)
+        await backend.trade_handler({**fill, "position_qty":"0", "timestamp":"2026-07-15T14:30:00Z"})
+        assert await adapter.observed_stock_quantity("AAPL") == 3
+        assert await adapter.observed_stock_quantity("SPY") is None
+        await adapter.place_stock_order(request)
+        await backend.trade_handler({**fill, "position_qty":"4"})
+        assert await adapter.observed_stock_quantity("AAPL") is None
+        await backend.trade_handler({**fill, "position_qty":"0", "timestamp":"2026-07-15T14:32:00Z"})
+        assert await adapter.observed_stock_quantity("AAPL") == 0
+        with pytest.raises(BrokerOrderError, match="exceeds the native position"):
+            await adapter.place_stock_order(request)
+        old_handler = backend.trade_handler
+        await adapter.reconnect()
+        await old_handler({**fill, "timestamp":"2026-07-15T14:33:00Z"})
+        assert await adapter.observed_stock_quantity("AAPL") is None
+        assert [op for op, _ in backend.calls].count("submit_order") == 1
+        assert ("get_positions", None) not in backend.calls
     finally:
         await adapter.close()
 

@@ -11,7 +11,6 @@ from algo_trader_broker_sdk import (
     AccountSummaryItem,
     HistoricalBar,
     OrderResult,
-    PositionItem,
     TradeUpdate,
 )
 
@@ -230,22 +229,6 @@ def map_account(account: Any) -> list[AccountSummaryItem]:
         for tag, raw in fields.items()
         if raw not in (None, "")
     ]
-
-
-def map_position(position: Any, *, account_id: str) -> PositionItem:
-    return PositionItem(
-        account=account_id,
-        contract_id=None,
-        symbol=text(value(position, "symbol")).strip().upper() or None,
-        sec_type="STK",
-        exchange=text(value(position, "exchange")).strip() or None,
-        currency="USD",
-        position=number(value(position, "qty")),
-        avg_cost=number(value(position, "avg_entry_price")),
-        local_symbol=text(value(position, "symbol")).strip().upper() or None,
-        primary_exchange=text(value(position, "exchange")).strip() or None,
-        trading_class=None,
-    )
 
 
 def map_bar(bar: Any) -> HistoricalBar:

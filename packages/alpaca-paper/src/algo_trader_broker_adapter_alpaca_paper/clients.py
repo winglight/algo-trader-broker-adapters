@@ -129,10 +129,6 @@ class AlpacaClients:
         self._load()
         return await self._call("get_account", self._trading.get_account)
 
-    async def get_positions(self) -> list[Any]:
-        self._load()
-        return list(await self._call("get_positions", self._trading.get_all_positions))
-
     async def get_asset(self, symbol: str) -> Any:
         self._load()
         return await self._call("get_asset", self._trading.get_asset, symbol)
