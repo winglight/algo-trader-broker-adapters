@@ -33,7 +33,7 @@ EARLY_SYMBOLS = {"QQQ", "SPY"}
 def early_session(detail, request, regular_open):
     day = date.fromisoformat(request.trade_date)
     contract = getattr(detail, "contract", None)
-    if (contract is None or len(request.bindings) != 1 or contract.symbol not in EARLY_SYMBOLS
+    if (contract is None or contract.symbol not in EARLY_SYMBOLS
             or contract.exchange != "SMART" or day < EARLY_START_DATE):
         return None
     key = day.strftime("%Y%m%d")
