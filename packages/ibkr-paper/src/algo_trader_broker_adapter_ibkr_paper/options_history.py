@@ -70,7 +70,8 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False):
                                         for code, message in errors)
         try:
             timeout = min(SESSION_VOLUME_TIMEOUT, adapter._qualification_timeout) if rth else adapter._qualification_timeout
-            rows = await asyncio.wait_for(future, timeout)
+            # Keep the native registration until cleanup can cancel the bar request.
+            rows = await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError as exc:
             if not rth:
                 raise
