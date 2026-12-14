@@ -7,7 +7,7 @@ import re
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 
-from algo_trader_broker_sdk import BrokerCapabilityError, BrokerConnectionError, BrokerContractError
+from algo_trader_broker_sdk import BrokerContractError
 from algo_trader_broker_sdk.options import ActivityQuery, OptionActivityPage, OptionLifecycleEvent, QualificationResult, check
 
 from .flex import xml
@@ -206,59 +206,16 @@ async def parse(raw, *, account, accounts, resolve_contract, retain, observed=No
     return page
 
 
-async def read(adapter, request, *, retain_evidence, resolve_contract=None, state_store=None):
-    check(type(request) is ActivityQuery and retain_evidence is not None,
-          "Flex lifecycle requires a scoped query and durable archive")
+async def read(adapter, request, *, state_store=None):
+    check(type(request) is ActivityQuery, "Lifecycle history requires a scoped query")
+
     async def operation(ib, bound):
-        reader = adapter._flex
-        async def resolve(native, symbol):
-            if resolve_contract is not None:
-                return await resolve_contract(native, symbol)
-            entry = adapter._option_catalog.get(native)
-            check(entry is not None and entry[0].local_symbol == symbol, "Flex contract qualification is unavailable")
-            return QualificationResult(entry[1].canonical_id, "EXACT", entry[0], entry[1], ())
-        # Cursor pages refer to immutable parsed statements within this bound
-        # connection, not to a new HTTP query with a moving report window.
-        if state_store is not None and request.cursor is not None:
-            page = await state_store.page(request.cursor, request.limit)
-            check(page is not None, "Flex cursor has no persisted report")
+        page = None if state_store is None else await state_store.page(request.cursor, request.limit)
+        if page is not None:
             return page
-        if request.cursor is not None:
-            saved = adapter._option_flex_pages.get(request.cursor)
-            check(saved is not None and saved[0] == (bound.scope, request.since), "Flex cursor expired or changed scope")
-            page, offset = saved[1:]
-        else:
-            try:
-                raw = await reader.fetch(bound.native_account_ref, retain_evidence, state_store=state_store)
-            except BrokerCapabilityError as exc:
-                if state_store is not None and exc.code == "IB_FLEX_UNCONFIGURED":
-                    persisted = await state_store.page(None, request.limit)
-                    if persisted is not None:
-                        return persisted
-                return OptionActivityPage((), None, False, now_wire(), (exc.code,))
-            except BrokerConnectionError:
-                return OptionActivityPage((), None, False, now_wire(), ("IB_FLEX_UNAVAILABLE",))
-            if raw is None:
-                return OptionActivityPage((), None, False, now_wire(), ("IB_FLEX_PENDING",))
-            page = await parse(raw, account=bound.native_account_ref, accounts=reader.accounts,
-                resolve_contract=resolve, retain=retain_evidence, statement_store=state_store)
-            if state_store is not None:
-                persisted = await state_store.page(None, request.limit)
-                if persisted is not None:
-                    return replace(persisted, complete=persisted.complete and page.complete,
-                        unresolved_refs=tuple(sorted(set(persisted.unresolved_refs + page.unresolved_refs))))
-            # since is a creation-time query in this API. Flex supplies economic
-            # dates; replay the bounded statement rather than silently lose late rows.
-            offset = 0
-        events = page.events[offset:offset + request.limit]
-        cursor = None
-        if offset + len(events) < len(page.events):
-            from uuid import uuid4
-            cursor = str(uuid4())
-            adapter._option_flex_pages[cursor] = ((bound.scope, request.since), page, offset + len(events))
-            while len(adapter._option_flex_pages) > 64:
-                adapter._option_flex_pages.popitem(last=False)
-        return OptionActivityPage(events, cursor, page.complete and cursor is None, page.observed_at, page.unresolved_refs)
+        check(request.cursor is None, "Lifecycle cursor has no retained report")
+        return OptionActivityPage((), None, False, now_wire(), ("IB_LIFECYCLE_CALLBACK_UNAVAILABLE",))
+
     return await adapter._option_read(request, operation)
 
 
@@ -266,7 +223,7 @@ async def import_statement(adapter, scope, raw, *, retain_evidence, resolve_cont
     check(retain_evidence is not None and resolve_contract is not None and state_store is not None,
           "Flex import requires durable evidence, qualifications and statement storage")
     async def operation(ib, bound):
-        accounts = adapter._flex.accounts or frozenset({bound.native_account_ref})
+        accounts = adapter._flex_archive_accounts or frozenset({bound.native_account_ref})
         check(bound.native_account_ref in accounts, "Flex account is outside the configured allowlist")
         # Invalid XML is retained for audit but never becomes a financial event.
         check(await retain_evidence(raw) == sha256(raw).hexdigest(), "Flex archive changed source file")

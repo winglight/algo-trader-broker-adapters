@@ -178,51 +178,18 @@ The existing walkthrough retains original/corrected executions and commissions,
 replays them from native recovery, and verifies one financial row with both
 revision records in MariaDB. No new database or frozen business fields are used.
 
-## Activity Flex lifecycle reads
+## Retained Activity Flex documents
 
-The existing options lifecycle port now reads Activity Flex XML through the
-fixed IB HTTPS SendRequest/GetStatement endpoints. Settings are
-`ib_flex_query_id`, `ib_flex_accounts` (a comma-separated native account allowlist),
-and the secret `ib_flex_token`. Inject the token through the existing Runner
-encrypted credential store; do not put it in profile config, logs or source
-control. There is no separate trading adapter. The authenticated Runner admin
-endpoint `PATCH /broker/admin/profiles/{profile_id}/flex` takes
-`config: {ib_flex_query_id, ib_flex_accounts}` and optional
-`secret_action: replace` with `secrets: {ib_flex_token}`. Use the existing
-`If-Match` revision and `Idempotency-Key` headers. `keep` retains the token;
-`clear` removes it. Empty query and allowlist disable Web Flex while retaining
-manual import. The response returns public configuration and credential presence,
-never the token. Saving replaces only the report reader, including for the active
-IB account, and is restored from the store at startup. Gateway connection settings
-remain deployment managed. Installer import stores an environment Flex token in
-the same encrypted store; once configured there, clearing it cannot restore a
-legacy environment token.
+The lifecycle history port reads retained statement pages for the verified
+account. It returns incomplete coverage when no retained page exists. Account
+snapshots receive positions and orders from native callbacks and use the
+Account Updates subscription for balances. Flex Web transport is retired.
 
-Use an Activity query with OptionEAE, Trades, OpenPositions and CashTransactions.
-The `ib-flex-eae-v1` parser accepts yyyyMMdd or ISO dates and retains the original
-XML, statement account/date range, parser version and row ordinals. The OptionEAE
-layout requires accountId, currency, assetCategory, symbol, conid,
-underlyingConid, underlyingSymbol, multiplier, strike, expiry, putCall, date,
-transactionType, quantity, tradePrice, proceeds, commisionsAndTax and tradeID.
-For exercise/assignment, the stock row must have an explicit relatedTradeID link,
-matching native underlying ID/date/quantity/strike/proceeds. No inference from
-position differences or approximate cash matching is used. Missing fields or
-links remain unresolved. Fees remain in the source evidence; this reader does
-not assign commission amounts to option fills.
-
-Runner retains pending reference codes across restarts. The process-wide token
-governor respects the one-request/second and ten-requests/minute limits; 1018
-blocks that token for a minute. Pending replies keep the same reference and are
-retried by the next read after a bounded delay. The response URL is ignored,
-redirects are rejected, XML is size/structure bounded and DTDs are rejected.
-Errors expose only fixed messages and numeric broker codes, never token URLs.
-
-Account receives explicit signed option changes and linked gross delivery cash
-before refreshing current funds. A finished report page does not certify
-account-wide lifecycle coverage through the current time. The synthetic native
-walkthrough and Account/Orders database flow verify the current layout; real
-account sample certification and profile-management configuration remain follow-up work.
-Exercise instructions remain disabled.
+The archived `ib-flex-eae-v1` document format retains the original XML,
+statement account/date range, parser version and row ordinals. Exercise and
+assignment require an explicit relatedTradeID link and matching native
+underlying ID, date, quantity, strike and proceeds. Missing fields or links
+remain unresolved. The parser bounds XML size and structure and rejects DTDs.
 
 Official XML can also be uploaded through the options-authenticated Account
 `/internal/options/v1/accounts/{account_id}/lifecycle/flex/import` endpoint, then

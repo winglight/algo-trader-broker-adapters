@@ -38,7 +38,7 @@ def setup(rows, native_types=None):
         reference = sha256(raw).hexdigest()
         archived[reference] = json.loads(raw)
         return reference
-    working = dict(source="IB_ALL_OPEN_ORDERS", orders=deepcopy(rows))
+    working = dict(source="IB_WORKING_ORDER_CALLBACKS", orders=deepcopy(rows))
     return adapter, ib, bound, working, retain, archived
 
 
@@ -135,8 +135,6 @@ async def test_qualified_nonoption_bag_is_outside_option_ownership_and_metadata_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_option_bag", [False, True])
 async def test_account_snapshot_keeps_current_inventory_without_downloading_history(monkeypatch, with_option_bag):
-    from algo_trader_broker_adapter_ibkr_paper import options_account_native
-
     future_stop = order("FUT", perm_id=19200, status="PreSubmitted")
     future_stop["contract"].update(symbol="MNQ", localSymbol="MNQZ6", lastTradeDateOrContractMonth="20261218")
     future_stop["order"].update(orderId=900, parentId=899, action="BUY", totalQuantity=1,
@@ -164,13 +162,11 @@ async def test_account_snapshot_keeps_current_inventory_without_downloading_hist
             values=[dict(tag=tag,value=value,currency=currency) for tag,value,currency in (
                 ("Currency","USD","BASE"),("NetLiquidation","10000","USD"),
                 ("TotalCashValue","9000","USD"),("AvailableFunds","8000","USD"))])
-    monkeypatch.setattr(options_account,"positions",AsyncMock(return_value=dict(source="IB_POSITION_MULTI",
-        positions=[], started_at=now(), completed_at=now())))
-    monkeypatch.setattr(options_account,"open_orders",AsyncMock(return_value=working))
-    completed = AsyncMock(side_effect=AssertionError('Account reads may not fetch completed orders'))
-    executions = AsyncMock(side_effect=AssertionError('Account reads may not fetch executions'))
-    monkeypatch.setattr(options_account_native, 'completed_orders', completed)
-    monkeypatch.setattr(options_account_native, 'executions', executions)
+    monkeypatch.setattr(options_account, "held_positions", lambda ib, account: dict(
+        source="IB_POSITION_SUBSCRIPTION", complete=True, positions=[], completed_at=now()))
+    monkeypatch.setattr(options_account, "working_callbacks", lambda ib, account: working)
+    ib.client = N(**{name: AsyncMock(side_effect=AssertionError("Account must not download trade results"))
+                    for name in ("reqOpenOrders", "reqAllOpenOrders", "reqPositions", "reqExecutions", "reqCompletedOrders")})
     monkeypatch.setattr(options_account,"account_values",values)
     async def retain_raw(raw):
         ref=sha256(raw).hexdigest()
@@ -185,27 +181,8 @@ async def test_account_snapshot_keeps_current_inventory_without_downloading_hist
     assert raw["orders"] == working and len(raw["orders"]["orders"]) == len(rows)
     assert raw["orders"]["orders"][1] == future_stop, "A futures protective stop must remain intact, never canceled or relabeled"
     assert len(raw["open_order_asset_evidence_refs"]) == (2 if with_option_bag else 0)
-    assert state.orders_complete
+    assert not state.orders_complete
     assert not state.executions_complete and not state.lifecycle_complete and not state.fees_complete
     assert 'completed_orders' not in raw and 'executions' not in raw and not state.cash_executions
-    completed.assert_not_called()
-    executions.assert_not_called()
-
-    # The typed Account boundary must still reject the real unowned option BAG.
-    from ati_shared_sdk.common.options.account_evidence import OrdersOwnershipEvidence, reconcile_account
-    from ati_shared_sdk.common.options.models import ExecutionTarget
-    from src.account.options_projection import RunnerAccountEvidence
-    target = ExecutionTarget(broker="IBKR",environment="PAPER",account_id=bound.scope.account,
-        profile_id=bound.scope.profile_id,expected_generation=bound.scope.expected_generation)
-    source = RunnerAccountEvidence(N(option_account_state=AsyncMock(return_value=state),
-        option_recovery_context=AsyncMock(return_value=None)))
-    observation = await source.option_account_observation(target)
-    ownership = OrdersOwnershipEvidence(execution_target=target,as_of=now(),checkpoint="a"*64,
-        complete=True,lots=[],allocated_lifecycle_refs=[],unresolved_order_refs=[],owned_order_refs=[],quality_reasons=[])
-    evidence = reconcile_account(observation,ownership)
-    if with_option_bag:
-        assert not evidence.complete and evidence.blocking_reasons == ["UNOWNED_ORDERS"]
-        assert evidence.unowned_order_refs == observation.open_order_refs
-    else:
-        assert evidence.complete and evidence.blocking_reasons == []
-        assert evidence.unowned_order_refs == []
+    for method in vars(ib.client).values():
+        method.assert_not_called()

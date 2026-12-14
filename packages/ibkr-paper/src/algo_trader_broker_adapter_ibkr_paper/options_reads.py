@@ -140,7 +140,6 @@ class IBOptionReads:
         self._option_parameter_reads = asyncio.Semaphore(2)
         self._option_expiry_listings = OrderedDict()
         self._option_expiry_listing_keys = WeakValueDictionary()
-        self._option_flex_pages = OrderedDict()
         self._option_history_pages = OrderedDict()
         self._option_history_lock = asyncio.Lock()
         self._option_session_bar_slots = asyncio.Semaphore(8)
@@ -185,7 +184,6 @@ class IBOptionReads:
             self._option_expiry_pages.clear()
             self._option_expiry_listings.clear()
             self._option_parameters.clear()
-            self._option_flex_pages.clear()
             self._option_history_pages.clear()
             self._option_live_observed = None
             self._option_live_books.clear()

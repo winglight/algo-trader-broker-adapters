@@ -1,7 +1,7 @@
 """Cold static qualification can trigger one new native financial capture."""
 from datetime import datetime,timedelta,timezone
 from types import SimpleNamespace as N
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from algo_trader_broker_adapter_ibkr_paper.options_account import fresh_account_capture
@@ -36,7 +36,8 @@ async def test_account_display_only_reads_current_native_sources(monkeypatch):
 
     stamp = '2026-12-08T15:00:00Z'
     bound = N(native_account_ref='PAPER')
-    ib = object()
+    ib = N(client=N(**{name: Mock(side_effect=AssertionError("Result queries are retired"))
+                       for name in ("reqAllOpenOrders", "reqPositions", "reqExecutions", "reqCompletedOrders")}))
 
     async def option_read(request, read):
         assert request == 'scope'
@@ -47,20 +48,18 @@ async def test_account_display_only_reads_current_native_sources(monkeypatch):
         dict(tag=key, currency='USD', value=amount)
         for key, amount in [('NetLiquidation', '100'), ('TotalCashValue', '80'), ('AvailableFunds', '60')]
     ]))
-    positions = AsyncMock(return_value=dict(positions=[
+    positions = Mock(return_value=dict(complete=True, positions=[
         dict(contract=dict(secType='OPT', conId=42, symbol='SPY', localSymbol='SPY 723C', currency='USD'),
              quantity=1, average_cost='7.33', received_at=stamp),
         dict(contract=dict(secType='STK')),
     ]))
-    orders = AsyncMock(return_value=dict(orders=[
+    orders = Mock(return_value=dict(orders=[
         dict(contract=dict(secType='BAG', symbol='SPY'), order=dict(permId=9, clientId=3), order_id=8),
         dict(contract=dict(secType='STK')),
     ]))
     monkeypatch.setattr(module, 'account_values', money)
-    monkeypatch.setattr(module, 'positions', positions)
-    monkeypatch.setattr(module, 'open_orders', orders)
-    for name in ('completed_orders', 'executions', 'position_cost', 'raw_bytes'):
-        monkeypatch.setattr(module, name, AsyncMock(side_effect=AssertionError('no history, fees or evidence')))
+    monkeypatch.setattr(module, 'held_positions', positions)
+    monkeypatch.setattr(module, 'working_callbacks', orders)
 
     result = await module.account_display(adapter, 'scope')
 
@@ -68,5 +67,8 @@ async def test_account_display_only_reads_current_native_sources(monkeypatch):
     assert result['equity_cash'] == '100' and result['option_buying_power'] == '60'
     assert [item['provider_contract_id'] for item in result['positions']] == ['42']
     assert [item['broker_order_id'] for item in result['open_orders']] == ['9']
-    for read in (money, positions, orders):
-        read.assert_awaited_once_with(ib, 'PAPER', timeout=1)
+    money.assert_awaited_once_with(ib, 'PAPER', timeout=1)
+    positions.assert_called_once_with(ib, 'PAPER')
+    orders.assert_called_once_with(ib, 'PAPER')
+    for method in vars(ib.client).values():
+        method.assert_not_called()

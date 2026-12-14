@@ -14,7 +14,8 @@ CID = 'opt_' + 'a' * 64
 
 
 def adapter():
-    return N(_option_reference_quotes=OrderedDict(), _option_reference_slots=asyncio.Semaphore(8))
+    return N(_option_reference_quotes=OrderedDict(), _option_reference_slots=asyncio.Semaphore(8),
+             _option_connection='fixture-connection', _option_reference_reads={})
 
 
 @pytest.mark.asyncio
@@ -24,14 +25,16 @@ async def test_qualified_strikes_share_underlying_and_complete_concurrently(monk
     )
     from algo_trader_broker_adapter_ibkr_paper import options_reads
 
-    keys = [OptionContractKey('QQQ','2026-11-27','C',strike,'USD',100,'AMERICAN','PHYSICAL','STANDARD_100_SHARES')
+    expiry = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat()
+    keys = [OptionContractKey('QQQ',expiry,'C',strike,'USD',100,'AMERICAN','PHYSICAL','STANDARD_100_SHARES')
             for strike in ('649','650')]
     contracts = tuple(OptionContract(option_contract_id(key),key,None,None,None,'UNKNOWN') for key in keys)
     request = QualificationRequest(protocol_version='options/1.0', execution_target='b'*64, profile_id='profile',
         expected_generation=1, account='account', environment='paper', contracts=contracts)
     started, running = [], asyncio.Event()
     underlying_reads = []
-    a = N(_option_catalog={}, _option_catalog_reads=asyncio.Semaphore(8))
+    a = N()
+    options_reads.IBOptionReads._init_option_reads(a)
 
     async def read(request, operation):
         return await operation(None, None)
@@ -99,11 +102,15 @@ async def test_latest_paired_native_quote_keeps_source_time_and_never_uses_remov
 @pytest.mark.asyncio
 async def test_timeout_cleans_only_owned_request_and_never_upgrades_execution(monkeypatch):
     ib,a=IB(),adapter()
-    contract=N(conId=123)
+    contract=Option('QQQ','20261112',688,'C','SMART',conId=123)
     monkeypatch.setattr(ib.client,'getReqId',lambda: 41)
     monkeypatch.setattr(ib.client,'reqHistoricalTicks',lambda *args: None)
     other=start_request(ib.wrapper, 40)
-    assert await last_bbo(a,ib,contract,asyncio.get_running_loop().time()+.01) is None
+    deadline = asyncio.get_running_loop().time() + .05
+    assert await last_bbo(a,ib,contract,deadline,max_wait=.01) is None
+    (flight,) = a._option_reference_reads.values()
+    assert set(requests(ib.wrapper)) == {40, 41}
+    assert await flight.task is None
     assert requests(ib.wrapper) == {40:other}
     request=N(purpose='ENTRY')
     snapshot=OptionMarketSnapshot('read',(),(CID,),False,0,datetime.now(timezone.utc).isoformat().replace('+00:00','Z'))
@@ -112,26 +119,37 @@ async def test_timeout_cleans_only_owned_request_and_never_upgrades_execution(mo
 
 
 @pytest.mark.asyncio
-async def test_silent_contract_releases_reference_slot_for_the_next_strike(monkeypatch):
+async def test_shared_reference_slot_releases_after_native_result(monkeypatch):
     ib, a = IB(), adapter()
     a._option_reference_slots = asyncio.Semaphore(1)
     ids = iter((40, 41))
     at = datetime.now(timezone.utc) - timedelta(hours=1)
     sent = []
+    first_sent = asyncio.Event()
     monkeypatch.setattr(ib.client, 'getReqId', lambda: next(ids))
 
     def historical(req_id, contract, *args):
         sent.append(contract.conId)
-        if contract.conId == 2:
+        if contract.conId == 1:
+            first_sent.set()
+        else:
             row = N(time=at, priceBid=1.9, priceAsk=2, sizeBid=1, sizeAsk=1)
             settle_request(ib.wrapper, req_id, result=[row])
 
     monkeypatch.setattr(ib.client, 'reqHistoricalTicks', historical)
     deadline = asyncio.get_running_loop().time() + 1
-    silent, quote = await asyncio.wait_for(asyncio.gather(
-        last_bbo(a, ib, N(conId=1), deadline, max_wait=.01),
-        last_bbo(a, ib, N(conId=2), deadline, max_wait=.01)), .5)
-    assert sent == [1, 2] and silent is None and quote == ('1.9','2',1,1,at)
+    first = Option('QQQ','20261112',687,'C','SMART',conId=1)
+    second = Option('QQQ','20261112',688,'C','SMART',conId=2)
+    async with asyncio.timeout(.5):
+        async with asyncio.TaskGroup() as tasks:
+            timed_out = tasks.create_task(last_bbo(a, ib, first, deadline, max_wait=.01))
+            await first_sent.wait()
+            quoted = tasks.create_task(last_bbo(a, ib, second, deadline))
+            assert await timed_out is None
+            assert sent == [1]
+            settle_request(ib.wrapper, 40, result=[])
+            assert await quoted == ('1.9','2',1,1,at)
+    assert sent == [1, 2]
     assert not requests(ib.wrapper)
 
 
@@ -233,6 +251,7 @@ async def test_closed_display_snapshot_releases_live_lines_without_shortening_hi
     a = adapter()
     IBOptionReads._init_option_reads(a)
     a._qualification_timeout = 8
+    a._remember_option_book = lambda bound, quote: IBOptionReads._remember_option_book(a, bound, quote)
     a._option_bound_contracts = lambda request, fresh: [N(conId=123)]
 
     async def run(request, operation):

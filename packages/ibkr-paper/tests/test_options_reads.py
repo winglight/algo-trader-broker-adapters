@@ -448,37 +448,33 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         from algo_trader_broker_adapter_ibkr_paper import flex
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
-        settings = dict(ib_flex_token="fixture-secret", ib_flex_query_id="123", ib_flex_accounts="DU-OPTIONS-FIXTURE")
-        adapter._flex = flex.FlexReader(settings)
+        from urllib.request import OpenerDirector
+        from algo_trader_broker_adapter_ibkr_paper.options_lifecycle import parse
+
+        adapter.configure_option_flex(dict(ib_flex_token="fixture-secret", ib_flex_query_id="123",
+            ib_flex_accounts=account))
         report = flex_xml(contracts[1], bindings[1])
-        responses = iter([
-            b'<FlexStatementResponse><Status>Success</Status><ReferenceCode>987</ReferenceCode><Url>https://untrusted.invalid/</Url></FlexStatementResponse>',
-            b'<FlexStatementResponse><Status>Warn</Status><ErrorCode>1019</ErrorCode></FlexStatementResponse>', report])
-        calls = []
-        def download(endpoint, token, reference):
-            calls.append((endpoint, reference))
-            assert token == "fixture-secret"
-            return next(responses)
-        pending = {}
-        async def save(key, reference): pending[key] = reference
-        store = SimpleNamespace(load=AsyncMock(side_effect=lambda key: pending.get(key)), save=save)
-        async def record_statement(raw, metadata, page):
-            store.saved_page = page
-            return page
-        async def read_statement_page(cursor, limit):
-            assert cursor is None and limit == 200
-            return getattr(store, "saved_page", None)
-        store.record, store.page = record_statement, read_statement_page
-        store.source_statement = AsyncMock(return_value=report)
-        monkeypatch.setattr(flex, "_download", download)
-        page = await adapter.option_lifecycle_events(ActivityQuery(**values, since=None, cursor=None, limit=200),
-            retain_evidence=retain, flex_state=store)
-        assert not page.complete and page.unresolved_refs == ("IB_FLEX_PENDING",)
-        # Rebuild the reader, retaining only the durable reference port.
-        adapter._flex = flex.FlexReader(settings)
-        page = await adapter.option_lifecycle_events(ActivityQuery(**values, since=None, cursor=None, limit=200),
-            retain_evidence=retain, flex_state=store)
-        assert page.complete
+        accounts = frozenset({account})
+
+        def unexpected_download(*args, **kwargs):
+            pytest.fail("Lifecycle history must never download Flex reports")
+
+        monkeypatch.setattr(OpenerDirector, "open", unexpected_download)
+        store = SimpleNamespace(page=AsyncMock(return_value=None))
+        query = ActivityQuery(**values, since=None, cursor=None, limit=200)
+        page = await adapter.option_lifecycle_events(query, retain_evidence=retain, flex_state=store)
+        assert not page.complete and page.unresolved_refs == ("IB_LIFECYCLE_CALLBACK_UNAVAILABLE",)
+
+        async def resolve(native, symbol):
+            return next(item for item in qualified.results if item.binding.broker_contract_id == native
+                        and item.binding.local_symbol == symbol)
+
+        historical = await parse(report, account=account, accounts=accounts,
+            resolve_contract=resolve, retain=retain)
+        store.page.return_value = historical
+        page = await adapter.option_lifecycle_events(query, retain_evidence=retain, flex_state=store)
+        assert page == historical and page.complete
+        store.page.assert_awaited_with(None, 200)
         # The original current-account read must not touch either retained or
         # remote Flex data, even when the caller supplies an old report store.
         store.page = AsyncMock(side_effect=AssertionError("Current account must not read Flex"))
@@ -505,9 +501,8 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
             monkeypatch.setattr(account_module, 'account_values', native_values)
         store.page.assert_not_awaited()
         store.source_statement.assert_not_awaited()
-        store.page = read_statement_page
-        assert calls == [("SendRequest", "123"), ("GetStatement", "987"), ("GetStatement", "987")]
-        assert list(pending.values()) == [None] and sha256(report).hexdigest() in retained
+        store.page = AsyncMock(return_value=historical)
+        assert sha256(report).hexdigest() in retained
         assert not state.activities and not state.fees
         from algo_trader_broker_adapter_ibkr_paper.options_cash_fees import parse as parse_fees
         report_fees, _ = await parse_fees(report, account="DU-OPTIONS-FIXTURE", retain=retain)
@@ -524,20 +519,16 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert lifecycle.raw_ref in retained and b"fixture-secret" not in b"".join(retained.values())
         repeated = await adapter.option_lifecycle_events(ActivityQuery(**values, since=None, cursor=None, limit=200),
             retain_evidence=retain, flex_state=store)
-        assert repeated.events[0].raw_ref == lifecycle.raw_ref and len(calls) == 3
-        from algo_trader_broker_adapter_ibkr_paper.options_lifecycle import parse
-        async def resolve(native, symbol):
-            return next(item for item in qualified.results if item.binding.broker_contract_id == native
-                        and item.binding.local_symbol == symbol)
+        assert repeated.events[0].raw_ref == lifecycle.raw_ref
         for kind, day, shares, cash in (("Exercise", "20261007", 100, "-59000"),
                                        ("Expiration", expiry_native, 0, "0")):
             page = await parse(flex_xml(contracts[0], bindings[0], kind=kind, day=day),
-                account="DU-OPTIONS-FIXTURE", accounts=adapter._flex.accounts, resolve_contract=resolve, retain=retain)
+                account="DU-OPTIONS-FIXTURE", accounts=accounts, resolve_contract=resolve, retain=retain)
             assert page.complete and len(page.events) == 1
             assert (page.events[0].kind, page.events[0].signed_option_contracts_delta,
                     page.events[0].delivered_shares, page.events[0].cash_delta) == (kind.upper(), -1, shares, cash)
         incomplete = await parse(report.replace(b' relatedTradeID="10001"', b'').replace(b' relatedTradeID="10002"', b''),
-            account="DU-OPTIONS-FIXTURE", accounts=adapter._flex.accounts, resolve_contract=resolve, retain=retain)
+            account="DU-OPTIONS-FIXTURE", accounts=accounts, resolve_contract=resolve, retain=retain)
         assert not incomplete.complete and not incomplete.events and incomplete.unresolved_refs
         with pytest.raises(BrokerContractError, match="DTD"):
             flex.xml(b'<!DOCTYPE root [<!ENTITY secret SYSTEM "file:///etc/passwd">]><root>&secret;</root>')

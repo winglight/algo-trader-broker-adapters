@@ -178,10 +178,12 @@ def _is_transient_ib_disconnect(exc: BaseException) -> bool:
 
 class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
     def configure_option_flex(self, settings: Mapping[str, Any]) -> None:
-        """Replace only the read-only report reader; retain the gateway session."""
-        from .flex import FlexReader
-        self._flex = FlexReader(settings)
-        self._option_flex_pages.clear()
+        """Set the local allowlist for retained historical documents."""
+        accounts = settings.get("ib_flex_accounts") or ""
+        self._flex_archive_accounts = (
+            frozenset(item.strip() for item in accounts.split(",") if item.strip())
+            if isinstance(accounts, str) else frozenset(accounts)
+        )
 
     adapter_id = "ibkr_paper"
 
@@ -201,8 +203,7 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         if self._configured_account is not None and not native_account_is_exact(self._configured_account):
             raise BrokerContractError("IB configured account must be an exact native reference")
         self._init_option_reads()
-        from .flex import FlexReader
-        self._flex = FlexReader(settings)
+        self.configure_option_flex(settings)
         if client is not None:
             self._settings = settings
             self._client = client
