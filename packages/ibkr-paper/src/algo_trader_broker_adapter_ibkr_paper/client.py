@@ -2923,7 +2923,7 @@ class IBAsyncClient:
 
         def recover():
             if self._ib is ib and self._connected.is_set():
-                asyncio.create_task(self._schedule_reconnect(reason='ib_account_ready_after_reset', expected_ib=ib))
+                asyncio.create_task(self._schedule_reconnect(reason='ib_portfolio_observation_lost', expected_ib=ib))
 
         ib.ati_positions = PortfolioSubscription(ib, account,
             lambda: self._emit_position_snapshot(ib, 'account_portfolio_stream'), recover)

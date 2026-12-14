@@ -98,6 +98,43 @@ async def test_position_reads_need_the_subscription_end_and_never_download_posit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('initial_image_complete', [False, True])
+async def test_invalid_portfolio_push_never_certifies_positions_or_retries_an_incomplete_login(initial_image_complete):
+    from algo_trader_broker_adapter_ibkr_paper.client import IBConnectionError
+    from algo_trader_broker_adapter_ibkr_paper.options_account_native import PortfolioSubscription
+
+    ib = native()
+    ib.isConnected = lambda: True
+    ib.client.reqPositions = Mock()
+    ib.client.reqExecutions = Mock()
+    ib.client.reqAccountUpdates = Mock()
+    client = client_for(ib)
+    client._ib = ib
+    client._connected.set()
+    changed, recover = Mock(), Mock()
+    ib.ati_positions = PortfolioSubscription(ib, 'fixture-a', changed, recover)
+    contract = Future("MNQ", "202612", "CME", conId=42)
+    ib.wrapper.updatePortfolio(contract, 2, 100, 200, 100, 0, 0, 'fixture-a')
+    if initial_image_complete:
+        ib.wrapper.accountDownloadEnd('fixture-a')
+        assert (await client.get_positions())[0].position == 2
+
+    ib.wrapper.updatePortfolio(contract, float('nan'), 100, 0, 100, 0, 0, 'fixture-a')
+    # Later valid deltas and an end marker on the compromised stream cannot
+    # restore the missing pre-gap holdings.
+    ib.wrapper.updatePortfolio(contract, 1, 100, 100, 100, 0, 0, 'fixture-a')
+    ib.wrapper.accountDownloadEnd('fixture-a')
+    ib.wrapper.updatePortfolio(contract, float('inf'), 100, 0, 100, 0, 0, 'fixture-a')
+    with pytest.raises(IBConnectionError, match="no complete observation"):
+        await client.get_positions()
+    assert changed.call_count == int(initial_image_complete)
+    assert recover.call_count == int(initial_image_complete)
+    ib.client.reqPositions.assert_not_called()
+    ib.client.reqExecutions.assert_not_called()
+    ib.client.reqAccountUpdates.assert_called_once_with(True, 'fixture-a')
+
+
+@pytest.mark.asyncio
 async def test_concurrent_first_reads_and_cancelled_caller_share_one_native_subscription():
     ib, started, finish = native(), asyncio.Event(), asyncio.Event()
     async def load():

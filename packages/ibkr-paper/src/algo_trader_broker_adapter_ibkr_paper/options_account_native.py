@@ -6,6 +6,7 @@ from dataclasses import asdict, is_dataclass
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 import json
+import logging
 
 from algo_trader_broker_sdk.options import check
 from ib_async import OrderStatus
@@ -68,6 +69,7 @@ def observe_callbacks(wrapper, observers):
                 delattr(wrapper, name)
 
 
+LOGGER = logging.getLogger(__name__)
 PORTFOLIO_STREAM_SOURCE = 'IB_ACCOUNT_PORTFOLIO_STREAM'
 
 
@@ -106,16 +108,25 @@ class PortfolioSubscription:
             if quantity == 0:
                 self.rows.pop(con_id, None)
             elif con_id not in self.rows and len(self.rows) >= 10000:
-                self.invalidate()
+                self._lose_update('portfolio capacity exceeded')
                 return
             else:
                 self.rows[con_id] = dict(contract=raw_value(contract), quantity=str(quantity),
                                           average_cost=raw_value(average_cost), received_at=now_wire())
         except (AttributeError, InvalidOperation, ValueError, TypeError):
-            self.invalidate()
+            self._lose_update('invalid native portfolio update')
             return
         if self.ready_at is not None:
             self.changed()
+
+    def _lose_update(self, reason):
+        was_ready = self.ready_at is not None
+        self.invalidate()
+        LOGGER.warning('IB portfolio observation invalidated: %s', reason)
+        # Recover a working observation once. Incomplete startup remains
+        # unavailable so a persistent bad initial image cannot loop reconnects.
+        if was_ready and self.recover is not None:
+            self.recover()
 
     def ready(self, account):
         if account == self.account and self.healthy and self.ready_at is None:
