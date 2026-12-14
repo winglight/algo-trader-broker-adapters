@@ -31,7 +31,7 @@ from .early_orders import (
 )
 from .logging_policy import install_native_logging, mark_expected_scanner_cancellation
 
-from .settings import IBGatewaySettings
+from .settings import IBGatewaySettings, native_account_is_exact
 from .exceptions import IBConnectionError, IBMarketDataError, IBOrderError, IBScreenerError
 from .market_data import (
     DOMLevel,
@@ -306,7 +306,6 @@ class IBAsyncClient:
         self._commission_report_listener: Callable[..., None] | None = None
         self._position_listener: Callable[..., None] | None = None
         self._account_value_listener: Callable[..., None] | None = None
-        self._account_updates_subscribed = False
         self._account_summary_load: tuple[IB, asyncio.Task] | None = None
         self._pnl_listener: Callable[[Any], None] | None = None
         self._pnl_subscription_lock = asyncio.Lock()
@@ -500,6 +499,8 @@ class IBAsyncClient:
         with suppress(Exception):
             self._remove_account_listeners(ib)
         with suppress(Exception):
+            self._close_portfolio_stream(ib)
+        with suppress(Exception):
             self._remove_core_listeners(ib)
         with suppress(Exception):
             ib.disconnect()
@@ -594,18 +595,17 @@ class IBAsyncClient:
                             error_handler = None
 
                     try:
-                        startup = {}
-                        if 'fetchFields' in inspect.signature(ib.connectAsync).parameters:
-                            startup['fetchFields'] = ~(
-                                StartupFetch.ORDERS_OPEN | StartupFetch.ORDERS_COMPLETE | StartupFetch.EXECUTIONS
-                            )
-                        from contextlib import nullcontext
-                        from .options_account_native import PositionSubscription, observe_callbacks
-                        position_end = nullcontext()
                         if isinstance(ib, IB):
-                            ib.ati_positions = PositionSubscription(ib)
-                            position_end = observe_callbacks(ib.wrapper, {"positionEnd": ib.ati_positions.ready})
-                        with position_end:
+                            from .native_requests import connect_native_socket
+
+                            await connect_native_socket(ib, host, self._settings.port,
+                                                        client_id=client_id, timeout=self._settings.connect_timeout)
+                            self._start_portfolio_stream(ib)
+                            ib.connectedEvent.emit()
+                        else:
+                            startup = {}
+                            if 'fetchFields' in inspect.signature(ib.connectAsync).parameters:
+                                startup['fetchFields'] = StartupFetch(0)
                             await ib.connectAsync(
                                 host,
                                 self._settings.port,
@@ -616,6 +616,7 @@ class IBAsyncClient:
                             )
                     except Exception as exc:  # pragma: no cover - network failure
                         last_exc = exc
+                        self._close_portfolio_stream(ib)
                         if error_handler is not None and error_event is not None:
                             with suppress(Exception):
                                 error_event -= error_handler  # type: ignore[operator]
@@ -738,6 +739,7 @@ class IBAsyncClient:
             self._remove_order_listeners(ib)
             self._remove_position_listeners(ib)
             self._remove_account_listeners(ib)
+            self._close_portfolio_stream(ib)
             self._remove_core_listeners(ib)
             await self._run_in_sync_executor(lambda client: client.disconnect(), ib)
             LOGGER.debug(
@@ -1545,30 +1547,7 @@ class IBAsyncClient:
         async def fetch(ib: IB) -> list[PositionItem]:
             if self._ib is not ib or not ib.isConnected():
                 raise ConnectionError("IB session changed before reading positions")
-            inventory = getattr(ib, "ati_positions", None)
-            if inventory is not None and (inventory.ready_at is None or inventory.failed):
-                raise IBConnectionError("IB position subscription has no initial end marker")
-            positions = ib.positions()
-            result: list[PositionItem] = []
-            for pos in positions:
-                contract = getattr(pos, "contract", None)
-                result.append(
-                    PositionItem(
-                        account=getattr(pos, "account", ""),
-                        contract_id=_safe_get(contract, "conId"),
-                        symbol=_safe_get(contract, "symbol"),
-                        sec_type=_safe_get(contract, "secType"),
-                        exchange=_safe_get(contract, "exchange"),
-                        currency=_safe_get(contract, "currency"),
-                        position=float(getattr(pos, "position", 0.0) or 0.0),
-                        avg_cost=float(getattr(pos, "avgCost", 0.0) or 0.0),
-                        local_symbol=_safe_get(contract, "localSymbol"),
-                        primary_exchange=_safe_get(contract, "primaryExchange"),
-                        trading_class=_safe_get(contract, "tradingClass"),
-                    )
-                )
-            self._dispatch_position_snapshot(result)
-            return result
+            return self._snapshot_positions(ib)
 
         return await self._read_connected_session(fetch)
 
@@ -2876,6 +2855,9 @@ class IBAsyncClient:
     def _install_position_listeners(self, ib: IB) -> None:
         if self._position_update_handler is None:
             return
+        if isinstance(ib, IB):
+            self._emit_position_snapshot(ib, 'account_portfolio_stream')
+            return
 
         if self._position_listener is None:
             position_event = getattr(ib, "positionEvent", None)
@@ -2891,10 +2873,7 @@ class IBAsyncClient:
                 else:
                     self._position_listener = _handle_position_event
 
-        # The connection owns the position subscription. Installing a local
-        # consumer never starts another download.
-        self._schedule_position_snapshot_emit(ib, "position_listener_install", delay=0.0)
-        self._schedule_position_snapshot_emit(ib, "position_listener_install", delay=0.5)
+        self._emit_position_snapshot(ib, 'position_listener_install')
 
     def _remove_position_listeners(self, ib: IB) -> None:
         if self._position_listener is not None:
@@ -2923,16 +2902,6 @@ class IBAsyncClient:
                 else:
                     self._account_value_listener = _handle_account_value_event
 
-        req_account_updates = getattr(ib, "reqAccountUpdates", None)
-        if callable(req_account_updates) and not self._account_updates_subscribed:
-            account = None
-            with suppress(Exception):
-                accounts = ib.managedAccounts()
-                account = accounts[0] if accounts else None
-            with suppress(Exception):
-                req_account_updates(True, account or "")
-                self._account_updates_subscribed = True
-
     def _remove_account_listeners(self, ib: IB) -> None:
         if self._account_value_listener is not None:
             account_value_event = getattr(ib, "accountValueEvent", None)
@@ -2941,15 +2910,30 @@ class IBAsyncClient:
                     account_value_event -= self._account_value_listener  # type: ignore[operator]
             self._account_value_listener = None
 
-        req_account_updates = getattr(ib, "reqAccountUpdates", None)
-        if callable(req_account_updates):
-            account = None
-            with suppress(Exception):
-                accounts = ib.managedAccounts()
-                account = accounts[0] if accounts else None
-            with suppress(Exception):
-                req_account_updates(False, account or "")
-        self._account_updates_subscribed = False
+    def _start_portfolio_stream(self, ib: IB) -> None:
+        from .options_account_native import PortfolioSubscription
+
+        accounts = {account for account in ib.managedAccounts() if native_account_is_exact(account)}
+        account = self._settings.account
+        if account is None and len(accounts) == 1:
+            account = next(iter(accounts))
+        if account not in accounts:
+            LOGGER.warning('IB account portfolio stream awaits a unique bound managed account')
+            return
+
+        def recover():
+            if self._ib is ib and self._connected.is_set():
+                asyncio.create_task(self._schedule_reconnect(reason='ib_account_ready_after_reset', expected_ib=ib))
+
+        ib.ati_positions = PortfolioSubscription(ib, account,
+            lambda: self._emit_position_snapshot(ib, 'account_portfolio_stream'), recover)
+
+    @staticmethod
+    def _close_portfolio_stream(ib: IB) -> None:
+        stream = getattr(ib, 'ati_positions', None)
+        if stream is not None:
+            ib.ati_positions = None
+            stream.close()
 
     def _account_summary_item_from_event(self, *args: Any) -> AccountSummaryItem | None:
         source = args[0] if args else None
@@ -2992,6 +2976,18 @@ class IBAsyncClient:
         asyncio.run_coroutine_threadsafe(_invoke(), loop)
 
     def _snapshot_positions(self, ib: IB) -> list[PositionItem]:
+        if isinstance(ib, IB):
+            stream = getattr(ib, 'ati_positions', None)
+            snapshot = stream.snapshot(stream.account) if stream else None
+            if snapshot is None or not snapshot['complete']:
+                raise IBConnectionError('IB portfolio stream has no complete observation for this connection')
+            return [PositionItem(
+                account=snapshot['account'], contract_id=row['contract']['conId'], symbol=row['contract']['symbol'],
+                sec_type=row['contract']['secType'], exchange=row['contract']['exchange'], currency=row['contract']['currency'],
+                position=float(row['quantity']), avg_cost=_optional_float(row['average_cost']) or 0.0,
+                local_symbol=row['contract']['localSymbol'], primary_exchange=row['contract']['primaryExchange'],
+                trading_class=row['contract']['tradingClass'],
+            ) for row in snapshot['positions']]
         positions_accessor = getattr(ib, "positions", None)
         if callable(positions_accessor):
             positions = positions_accessor()
@@ -3017,7 +3013,7 @@ class IBAsyncClient:
             )
         return result
 
-    def _dispatch_position_snapshot(self, positions: list[PositionItem]) -> None:
+    def _dispatch_position_snapshot(self, ib: IB, positions: list[PositionItem]) -> None:
         handler = self._position_update_handler
         if handler is None:
             return
@@ -3031,6 +3027,10 @@ class IBAsyncClient:
             return
 
         async def _invoke() -> None:
+            stream = getattr(ib, 'ati_positions', None)
+            if (self._ib is not ib or not self._connected.is_set() or self._position_update_handler is not handler
+                    or isinstance(ib, IB) and (stream is None or stream.ready_at is None)):
+                return
             try:
                 await handler(list(positions))
             except Exception:  # pragma: no cover - consumer failures
@@ -3039,31 +3039,16 @@ class IBAsyncClient:
         asyncio.run_coroutine_threadsafe(_invoke(), loop)
 
     def _emit_position_snapshot(self, ib: IB, source: str) -> None:
-        if self._position_update_handler is None:
+        if self._position_update_handler is None or self._ib is not ib or not self._connected.is_set():
             return
         try:
             positions = self._snapshot_positions(ib)
+        except IBConnectionError:
+            return
         except Exception:
             LOGGER.exception("Failed to snapshot live positions from %s", source)
             return
-        self._dispatch_position_snapshot(positions)
-
-    def _schedule_position_snapshot_emit(self, ib: IB, source: str, *, delay: float) -> None:
-        if self._position_update_handler is None:
-            return
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            with suppress(RuntimeError):
-                loop = asyncio.get_running_loop()
-        if loop is None or loop.is_closed():
-            return
-
-        async def _emit_later() -> None:
-            if delay > 0:
-                await asyncio.sleep(delay)
-            self._emit_position_snapshot(ib, source)
-
-        loop.create_task(_emit_later())
+        self._dispatch_position_snapshot(ib, positions)
 
     def _dispatch_trade_update(self, update: TradeUpdate) -> None:
         handler = self._trade_update_handler
@@ -3481,6 +3466,10 @@ class IBAsyncClient:
             # 1100 = connectivity lost
             # 1101 = connectivity restored, data lost and requests should be recovered
             # 1102 = connectivity restored, data maintained
+            if code in {1100, 1101, 2100, 2101}:
+                stream = getattr(ib, 'ati_positions', None)
+                if stream is not None:
+                    stream.invalidate()
             if code in {1100, 1101}:
                 LOGGER.warning("IB disconnected or data lost (code %s): %s", code, msg)
                 asyncio.create_task(

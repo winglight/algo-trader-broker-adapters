@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 import json
 
@@ -68,36 +68,94 @@ def observe_callbacks(wrapper, observers):
                 delattr(wrapper, name)
 
 
-class PositionSubscription:
-    """Keep the original receive clocks of the subscription owned by IB login."""
+PORTFOLIO_STREAM_SOURCE = 'IB_ACCOUNT_PORTFOLIO_STREAM'
 
-    def __init__(self, ib):
+
+class PortfolioSubscription:
+    """Project the holdings pushed on the connection's account-value subscription."""
+
+    def __init__(self, ib, account, changed, recover=None):
+        self.account = account
+        self.changed = changed
+        self.recover = recover
         self.rows = {}
         self.ready_at = None
-        self.failed = False
-        ib.positionEvent += self.observe
-
-    def observe(self, position):
+        self.healthy = True
+        self.awaiting_account_ready = False
+        self.callbacks = observe_callbacks(ib.wrapper, {
+            'updatePortfolio': self.observe,
+            'accountDownloadEnd': self.ready,
+            'updateAccountValue': self.account_value,
+        })
+        self.callbacks.__enter__()
         try:
-            key = (position.account, position.contract.conId)
-            if position.position == 0:
-                self.rows.pop(key, None)
-            elif key not in self.rows and len(self.rows) >= 10000:
-                self.failed = True
-            else:
-                self.rows[key] = dict(contract=raw_value(position.contract), quantity=str(position.position),
-                                      average_cost=str(position.avgCost), received_at=now_wire())
-        except (AttributeError, ValueError, TypeError):
-            self.failed = True
+            # A single subscription per socket supplies funds and holdings.
+            ib.client.reqAccountUpdates(True, account)
+        except BaseException:
+            self.close()
+            raise
 
-    def ready(self):
-        self.ready_at = now_wire()
+    def observe(self, contract, position, _price, _value, average_cost, _unrealized, _realized, account):
+        if account != self.account or not self.healthy:
+            return
+        try:
+            con_id = contract.conId
+            quantity = Decimal(str(position))
+            if type(con_id) is not int or con_id <= 0 or not contract.secType or not quantity.is_finite():
+                raise ValueError('Invalid native portfolio position')
+            if quantity == 0:
+                self.rows.pop(con_id, None)
+            elif con_id not in self.rows and len(self.rows) >= 10000:
+                self.invalidate()
+                return
+            else:
+                self.rows[con_id] = dict(contract=raw_value(contract), quantity=str(quantity),
+                                          average_cost=raw_value(average_cost), received_at=now_wire())
+        except (AttributeError, InvalidOperation, ValueError, TypeError):
+            self.invalidate()
+            return
+        if self.ready_at is not None:
+            self.changed()
+
+    def ready(self, account):
+        if account == self.account and self.healthy and self.ready_at is None:
+            self.ready_at = now_wire()
+            self.changed()
+
+    def account_value(self, tag, value, _currency, account):
+        if account != self.account or tag.lower() != 'accountready':
+            return
+        readiness = str(value).lower()
+        if readiness == 'false':
+            self.invalidate()
+            self.awaiting_account_ready = True
+        elif readiness == 'true' and self.awaiting_account_ready:
+            self.awaiting_account_ready = False
+            if self.recover is not None:
+                self.recover()
+
+    def invalidate(self):
+        self.healthy = False
+        self.ready_at = None
+        self.rows.clear()
+
+    def close(self):
+        self.invalidate()
+        self.callbacks.__exit__(None, None, None)
 
     def snapshot(self, account):
-        available = self.ready_at is not None and not self.failed
-        return dict(source="IB_POSITION_SUBSCRIPTION", account=account, ready_at=self.ready_at,
-                    completed_at=now_wire(), complete=available,
-                    positions=[row for (owner, _), row in self.rows.items() if owner == account])
+        available = account == self.account and self.ready_at is not None and self.healthy
+        return dict(source=PORTFOLIO_STREAM_SOURCE, account=account,
+                    ready_at=self.ready_at if available else None, completed_at=now_wire(),
+                    complete=available, positions=list(self.rows.values()) if available else [])
+
+
+def held_positions(ib, account):
+    subscriber = getattr(ib, 'ati_positions', None)
+    if subscriber is None:
+        return dict(source=PORTFOLIO_STREAM_SOURCE, account=account, complete=False,
+                    completed_at=now_wire(), positions=[])
+    return subscriber.snapshot(account)
 
 
 def working_callbacks(ib, account):

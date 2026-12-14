@@ -8,7 +8,7 @@ from algo_trader_broker_sdk import SubmissionGate
 from algo_trader_broker_sdk.cash_control import CashOrderEvidence
 from algo_trader_broker_sdk.options import check
 
-from .options_account_native import raw_bytes
+from .options_account_native import held_positions, raw_bytes
 from .options_orders import transport_ready
 
 async def validate_close(ib, contract, order):
@@ -28,12 +28,13 @@ async def validate_close(ib, contract, order):
 
 def check_close_inventory(ib, exact, order):
     """Use the current connection's original position updates for a reduction."""
-    matches = [item for item in ib.positions(order.account)
-        if item.account == order.account and item.contract.conId == exact.conId]
+    inventory = held_positions(ib, order.account)
+    check(inventory['complete'], 'Cash close requires a complete native portfolio observation')
+    matches = [item for item in inventory['positions'] if item['contract']['conId'] == exact.conId]
     quantity = Decimal(str(order.totalQuantity))
-    native = Decimal(str(matches[0].position)) if len(matches) == 1 else Decimal(0)
-    check(len(matches) == 1 and matches[0].contract.secType == "STK"
-          and matches[0].contract.symbol == exact.symbol and matches[0].contract.currency == "USD"
+    native = Decimal(matches[0]['quantity']) if len(matches) == 1 else Decimal(0)
+    check(len(matches) == 1 and matches[0]['contract']['secType'] == 'STK'
+          and matches[0]['contract']['symbol'] == exact.symbol and matches[0]['contract']['currency'] == 'USD'
           and quantity.is_finite() and native.is_finite() and order.action in {'BUY', 'SELL'}
           and ((order.action == 'SELL' and native > 0) or (order.action == 'BUY' and native < 0))
           and 0 < quantity <= abs(native), "Cash close exceeds the native position in its reducing direction")

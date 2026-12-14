@@ -131,15 +131,22 @@ async def test_option_cancel_uses_only_current_pushed_order(monkeypatch, termina
 
 @pytest.mark.asyncio
 async def test_cash_close_uses_held_native_position_updates(monkeypatch):
+    from algo_trader_broker_adapter_ibkr_paper.options_account_native import PortfolioSubscription
+
     ib = IB()
     contract = Stock('QQQ', 'SMART', 'USD', conId=101)
     order = Order(account='DU-FIXTURE', action='SELL', totalQuantity=2)
     monkeypatch.setattr(ib, 'reqContractDetailsAsync', AsyncMock(return_value=[ContractDetails(contract=contract)]))
     position_read = Mock(side_effect=AssertionError('Cash close may not download positions'))
     monkeypatch.setattr(ib.client, 'reqPositionsMulti', position_read)
-    ib.wrapper.position(order.account, contract, 2, 400)
+    monkeypatch.setattr(ib.client, 'reqAccountUpdates', Mock())
+    ib.ati_positions = PortfolioSubscription(ib, order.account, lambda: None)
+    ib.wrapper.updatePortfolio(contract, 2, 400, 800, 400, 0, 0, order.account)
+    with pytest.raises(BrokerContractError, match='complete native portfolio observation'):
+        await validate_close(ib, contract, order)
+    ib.wrapper.accountDownloadEnd(order.account)
     assert await validate_close(ib, contract, order) == contract
-    ib.wrapper.position(order.account, contract, 1, 400)
+    ib.wrapper.updatePortfolio(contract, 1, 400, 400, 400, 0, 0, order.account)
     with pytest.raises(BrokerContractError, match='exceeds the native position'):
         await validate_close(ib, contract, order)
     position_read.assert_not_called()

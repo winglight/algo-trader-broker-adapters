@@ -35,7 +35,8 @@ def stock_position(instrument_id, *args, **kwargs):
 
 
 def stock_inventory(source, positions, *args, **kwargs):
-    check(source in {"IB_POSITION_MULTI", "IB_POSITION_SUBSCRIPTION"}, "Stock inventory belongs to another native source")
+    check(source in {"IB_POSITION_MULTI", "IB_POSITION_SUBSCRIPTION", "IB_ACCOUNT_PORTFOLIO_STREAM"},
+          "Stock inventory belongs to another native source")
     for item in positions:
         stock_identity(item.instrument_id)
     check(kwargs.pop("provider_id", "IBKR") == "IBKR", "Native source provider cannot be overridden")

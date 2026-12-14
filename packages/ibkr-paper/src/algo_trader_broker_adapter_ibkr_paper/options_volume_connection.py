@@ -5,7 +5,7 @@ from secrets import randbelow
 from algo_trader_broker_sdk import BrokerConnectionError
 from algo_trader_broker_sdk.options import check
 
-from .native_requests import connect_market_data_socket
+from .native_requests import connect_native_socket
 
 
 SEND_INTERVAL = 0.08
@@ -45,7 +45,7 @@ class OptionVolumeConnection:
             if ib is None or not ib.isConnected():
                 ib = IB()
                 try:
-                    await connect_market_data_socket(ib, active.client.host, active.client.port,
+                    await connect_native_socket(ib, active.client.host, active.client.port,
                         client_id=300000000 + randbelow(100000000), timeout=2)
                     check(generation == self._generation and account in ib.managedAccounts(),
                           'Option volume connection context changed')

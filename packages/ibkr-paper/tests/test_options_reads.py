@@ -413,18 +413,18 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
                     decoder.interpret(["74", "1", str(req_id)])
             asyncio.get_running_loop().call_soon(receive)
 
-        from algo_trader_broker_adapter_ibkr_paper.options_account_native import PositionSubscription
+        from algo_trader_broker_adapter_ibkr_paper.options_account_native import PortfolioSubscription
 
         account = "DU-OPTIONS-FIXTURE"
-        ib.ati_positions = PositionSubscription(ib)
+        monkeypatch.setattr(ib.client, 'reqAccountUpdates', lambda subscribe, target: None)
+        ib.ati_positions = PortfolioSubscription(ib, account, lambda: None)
         for strike, qty, cost in ((590, "2", 240.), (595, "-2", 90.)):
             contract = adapter._option_catalog[str(1000 + strike)][2].contract
-            ib.wrapper.position(account, contract, Decimal(qty), cost)
             ib.wrapper.updatePortfolio(contract, Decimal(qty), 2.5 if strike == 590 else 1.0,
                 500.0 if strike == 590 else -200.0, cost,
                 20.0 if strike == 590 else -20.0, 0.0, account)
-        ib.wrapper.position(account, Stock("SPY", "SMART", "USD", conId=100), Decimal('-100'), 0.)
-        ib.ati_positions.ready()
+        ib.wrapper.updatePortfolio(Stock("SPY", "SMART", "USD", conId=100), Decimal('-100'), 0., 0., 0., 0., 0., account)
+        ib.wrapper.accountDownloadEnd(account)
         ib.wrapper.openOrder(17, native, Order(orderId=17, clientId=40, permId=19001,
             account=account, totalQuantity=2, action="BUY", orderType="LMT", lmtPrice=1.25),
             OrderState(status="Submitted"))
@@ -543,10 +543,10 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert "IB_POSITION_COST_UNIT_UNVERIFIED" not in state.quality_reasons
         assert state.positions_complete and not state.unresolved_positions
         stock = state.stock_inventory
-        assert stock.complete and stock.source == 'IB_POSITION_SUBSCRIPTION'
+        assert stock.complete and stock.source == 'IB_ACCOUNT_PORTFOLIO_STREAM'
         assert [(item.instrument_id,item.symbol,item.signed_quantity) for item in stock.positions] == [('IBKR:100','SPY','-100')]
         assert stock.raw_ref in retained and stock.positions[0].raw_ref in retained
-        assert json.loads(retained[stock.raw_ref])['source'] == 'IB_POSITION_SUBSCRIPTION'
+        assert json.loads(retained[stock.raw_ref])['source'] == 'IB_ACCOUNT_PORTFOLIO_STREAM'
         assert not state.orders_complete and not state.executions_complete and not state.lifecycle_complete
         assert [(r.broker_order_session_key, r.broker_order_id) for r in state.open_order_refs] == [("IBKR_PERM_ID", "19001")]
         assert state.source_checkpoint in retained
@@ -1000,8 +1000,12 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         if gate_factory is None:
             # The native SELL/CLOSE gate still requires an actual position callback.
             from algo_trader_broker_sdk import StockOrderRequest
+            from algo_trader_broker_adapter_ibkr_paper.options_account_native import PortfolioSubscription
             stock_contract = Stock("SPY", "SMART", "USD", conId=100)
-            ib.wrapper.position("DU-OPTIONS-FIXTURE", stock_contract, 1, 20.0)
+            monkeypatch.setattr(ib.client, 'reqAccountUpdates', lambda subscribe, target: None)
+            ib.ati_positions = PortfolioSubscription(ib, 'DU-OPTIONS-FIXTURE', lambda: None)
+            ib.wrapper.updatePortfolio(stock_contract, 1, 20, 20, 20, 0, 0, 'DU-OPTIONS-FIXTURE')
+            ib.wrapper.accountDownloadEnd('DU-OPTIONS-FIXTURE')
             async def cash_authority():
                 stored.append(b"explicit-fixture-cash-authority")
             close_gate = SubmissionGate(cash_authority, lambda: None)
@@ -1022,7 +1026,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                 return ref
             booked = await adapter.option_account_state(scope, retain_lifecycle=archive_cash)
             assert not booked.cash_executions
-            ib.wrapper.position("DU-OPTIONS-FIXTURE", stock_contract, 0, 20.0)
+            ib.wrapper.updatePortfolio(stock_contract, 0, 20, 0, 20, 0, 0, 'DU-OPTIONS-FIXTURE')
             denied = SubmissionGate(cash_authority, lambda: None)
             with pytest.raises(BrokerContractError, match="exceeds the native position in its reducing direction"):
                 await adapter.place_stock_order_guarded(close, denied)

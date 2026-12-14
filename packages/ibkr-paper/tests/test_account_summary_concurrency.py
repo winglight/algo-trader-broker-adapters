@@ -59,24 +59,42 @@ def test_native_account_pnl_publishes_total_and_realized_samples_independently()
 @pytest.mark.asyncio
 async def test_position_reads_need_the_subscription_end_and_never_download_positions():
     from algo_trader_broker_adapter_ibkr_paper.client import IBConnectionError
-    from algo_trader_broker_adapter_ibkr_paper.options_account_native import PositionSubscription
+    from algo_trader_broker_adapter_ibkr_paper.options_account_native import PortfolioSubscription
 
     ib = native()
     ib.isConnected = lambda: True
     ib.client.reqPositions = Mock()
+    ib.client.reqAccountUpdates = Mock()
     client = client_for(ib)
     client._ib = ib
     client._connected.set()
-    ib.ati_positions = PositionSubscription(ib)
-    with pytest.raises(IBConnectionError, match="initial end marker"):
+    recover = Mock()
+    ib.ati_positions = PortfolioSubscription(ib, 'fixture-a', lambda: None, recover)
+    with pytest.raises(IBConnectionError, match="no complete observation"):
         await client.get_positions()
     contract = Future("MNQ", "202612", "CME", conId=42)
-    ib.wrapper.position("fixture-a", contract, -1, 100)
-    ib.ati_positions.ready()
+    ib.wrapper.updatePortfolio(contract, -1, 100, -100, 100, 0, 0, 'fixture-a')
+    ib.wrapper.accountDownloadEnd('fixture-b')
+    with pytest.raises(IBConnectionError, match="no complete observation"):
+        await client.get_positions()
+    ib.wrapper.accountDownloadEnd('fixture-a')
     assert (await client.get_positions())[0].position == -1
-    ib.wrapper.position("fixture-a", contract, -2, 100)
+    ib.wrapper.updatePortfolio(contract, 10, 100, 1000, 100, 0, 0, 'fixture-b')
+    assert (await client.get_positions())[0].position == -1
+    ib.wrapper.updatePortfolio(contract, -2, 100, -200, 100, 0, 0, 'fixture-a')
     assert (await client.get_positions())[0].position == -2
+    ib.wrapper.updatePortfolio(contract, 0, 100, 0, 100, 0, 0, 'fixture-a')
+    assert await client.get_positions() == []
+    ib.wrapper.updateAccountValue('accountReady', 'false', '', 'fixture-a')
+    ib.wrapper.accountDownloadEnd('fixture-a')
+    with pytest.raises(IBConnectionError, match="no complete observation"):
+        await client.get_positions()
+    recover.assert_not_called()
+    ib.wrapper.updateAccountValue('accountReady', 'true', '', 'fixture-a')
+    ib.wrapper.updateAccountValue('accountReady', 'true', '', 'fixture-a')
+    recover.assert_called_once_with()
     ib.client.reqPositions.assert_not_called()
+    ib.client.reqAccountUpdates.assert_called_once_with(True, 'fixture-a')
 
 
 @pytest.mark.asyncio

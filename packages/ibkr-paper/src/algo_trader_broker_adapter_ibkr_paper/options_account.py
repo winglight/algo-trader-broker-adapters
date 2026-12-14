@@ -16,7 +16,7 @@ from algo_trader_broker_sdk.options_account import (
     OptionAccountState, UnresolvedOptionPosition,
 )
 
-from .options_account_native import account_values, raw_bytes, raw_value, working_callbacks
+from .options_account_native import account_values, held_positions, raw_bytes, raw_value, working_callbacks
 from .options_reads import contract_from_details, native_decimal, now_wire
 
 
@@ -214,14 +214,6 @@ async def account_display(adapter, request):
             raw_broker_buying_power={item.name:item.value for item in power},
             quality_reasons=['IB_ACCOUNT_NOT_READY'] if not_ready else [])
     return await adapter._option_read(request, read)
-
-
-def held_positions(ib, account):
-    subscriber = getattr(ib, 'ati_positions', None)
-    if subscriber is None:
-        return dict(source='IB_POSITION_SUBSCRIPTION', account=account, complete=False,
-                    completed_at=now_wire(), positions=[])
-    return subscriber.snapshot(account)
 
 
 async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None):
