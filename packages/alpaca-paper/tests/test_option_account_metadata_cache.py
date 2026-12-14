@@ -145,3 +145,27 @@ async def test_option_callback_gap_and_failed_sink_do_not_publish_stale_or_unret
     after = await adapter.option_account_state(VERIFIED.scope)
     assert after.positions == after.unresolved_positions == after.open_order_refs == ()
     assert not after.positions_complete
+
+
+@pytest.mark.asyncio
+async def test_stock_callbacks_preserve_symbol_coverage_and_original_position_frame():
+    adapter, backend, _ = await account()
+    order = dict(id=ORDER, symbol="SPY", asset_id=STOCK, asset_class="us_equity",
+                 order_class="simple", status="filled", side="buy", filled_qty="1", qty="1")
+    raw = frame("fill", earlier(1), order, execution_id=OPTION, position_qty="3", qty="1", price="500")
+    await backend.trade_handler(CapturedTradeFrame(raw, None))
+    retain = AsyncMock(side_effect=lambda data: sha256(data).hexdigest())
+
+    observed = await adapter.option_account_state(VERIFIED.scope, retain_lifecycle=retain)
+    stock = observed.stock_inventory
+    assert stock is not None and not stock.complete
+    assert stock.reason_codes == ("ALPACA_STOCK_CALLBACKS_PARTIAL",)
+    assert [(item.instrument_id, item.signed_quantity, item.raw_ref) for item in stock.positions] == [
+        (f"ALPACA:{STOCK}", "3", sha256(raw).hexdigest()),
+    ]
+    assert retain.await_args_list[0] == call(raw)
+    assert not observed.positions_complete
+    assert backend.get_option_resource.await_args_list == [call("/v2/account")]
+    await backend.trade_handler(CapturedTradeFrame(
+        frame("fill", earlier(0), order, execution_id=SECOND_OPTION, qty="1", price="500"), None))
+    assert (await adapter.option_account_state(VERIFIED.scope, retain_lifecycle=retain)).stock_inventory is None

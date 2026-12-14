@@ -2,9 +2,10 @@
 
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from uuid import UUID
 
 from algo_trader_broker_sdk import TradeUpdate
 
@@ -14,6 +15,16 @@ WORKING = frozenset({'accepted', 'pending_new', 'accepted_for_bidding', 'new', '
 MAX_ORDERS = 2048
 MAX_EXECUTIONS = 4096
 MAX_POSITIONS = 2048
+MAX_POSITION_FRAME_BYTES = 65536
+
+
+@dataclass(frozen=True, slots=True)
+class StockPositionCallback:
+    asset_id: str
+    quantity: Decimal
+    observed_at: datetime
+    received_at: datetime
+    raw: bytes
 
 
 class StockCallbacks:
@@ -21,8 +32,11 @@ class StockCallbacks:
         self.orders: OrderedDict[str, tuple[str, TradeUpdate]] = OrderedDict()
         self.fills: OrderedDict[str, TradeUpdate] = OrderedDict()
         self.positions: OrderedDict[str, tuple[datetime | None, Decimal | None]] = OrderedDict()
+        self.position_evidence: dict[str, StockPositionCallback] = {}
 
-    def accept_position(self, symbol: str, observed_at: datetime | None, native_quantity: object) -> None:
+    def accept_position(self, symbol: str, observed_at: datetime | None, native_quantity: object, *,
+                        asset_id: str | None = None, received_at: datetime | None = None,
+                        raw: bytes | None = None) -> None:
         if not symbol:
             return
         quantity = None
@@ -37,12 +51,27 @@ class StockCallbacks:
         if prior_at is not None and observed_at is not None:
             if observed_at < prior_at:
                 return
-            if observed_at == prior_at and quantity != prior_quantity:
+            prior = self.position_evidence.get(symbol)
+            if observed_at == prior_at and (quantity != prior_quantity or (
+                prior is not None and asset_id is not None and prior.asset_id != asset_id
+            )):
                 quantity = None
         self.positions[symbol] = (observed_at or prior_at, quantity)
         self.positions.move_to_end(symbol)
+        self.position_evidence.pop(symbol, None)
+        if (quantity is not None and observed_at is not None and received_at is not None
+                and observed_at <= received_at and raw and len(raw) <= MAX_POSITION_FRAME_BYTES):
+            try:
+                native_id = str(UUID(asset_id or ""))
+            except ValueError:
+                pass
+            else:
+                self.position_evidence[symbol] = StockPositionCallback(
+                    native_id, quantity, observed_at, received_at, raw
+                )
         if len(self.positions) > MAX_POSITIONS:
-            self.positions.popitem(last=False)
+            removed, _ = self.positions.popitem(last=False)
+            self.position_evidence.pop(removed, None)
 
     def position_quantity(self, symbol: str) -> Decimal | None:
         fact = self.positions.get(symbol)

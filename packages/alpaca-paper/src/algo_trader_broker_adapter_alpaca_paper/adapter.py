@@ -360,6 +360,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         return items
 
     async def _handle_native_trade_update(self, payload: Any, callbacks: StockCallbacks, account: str | None) -> None:
+        received_at = datetime.now(UTC)
+        stock_frame = None
         if isinstance(payload, CapturedTradeFrame):
             frame = payload
             try:
@@ -376,6 +378,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
                 if not isinstance(payload, dict) or not isinstance(payload.get("order"), dict):
                     raise BrokerConnectionError("Alpaca trade update is malformed; raw evidence retained")
                 return
+            stock_frame = frame.raw
         event = text(value(payload, "event")).strip().lower()
         order = value(payload, "order") or payload
         if _option_order(order):
@@ -413,7 +416,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             callbacks.accept(text(value(order, 'status')).lower(), update)
             if event in {"fill", "partial_fill"}:
                 callbacks.accept_position(text(value(order, "symbol")).strip().upper(),
-                    update.event_time if native_timestamp else None, value(payload, "position_qty"))
+                    update.event_time if native_timestamp else None, value(payload, "position_qty"),
+                    asset_id=text(value(order, "asset_id")), received_at=received_at, raw=stock_frame)
                 await self._publish_account(await self._backend.get_account())
 
     async def _start_trade_updates(self) -> None:

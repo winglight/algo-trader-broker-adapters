@@ -6,6 +6,7 @@ reads are evidence, not Paper certification or an execution authorization.
 
 from collections import OrderedDict, deque
 import re
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -18,7 +19,7 @@ from algo_trader_broker_sdk.options import (
     QualificationResult, SnapshotRequest, check, option_contract_id, timestamp,
 )
 from algo_trader_broker_sdk.options_account import (
-    NativeBuyingPower, NativeOrderReference,
+    NativeBuyingPower, NativeOrderReference, NativeStockInventory, NativeStockPosition,
     OptionAccountPermissions, OptionAccountPosition, OptionAccountState, UnresolvedOptionPosition,
 )
 from algo_trader_broker_sdk.options_capabilities import OptionCapabilities, OptionCapability, OptionShapeCapability
@@ -379,8 +380,29 @@ class AlpacaOptionReads:
                 asset_type=item.asset_type) for item in orders], positions_complete=False, orders_complete=False,
             quality_reasons=[POSITIONS_INCOMPLETE, ORDERS_INCOMPLETE])
 
+    async def _retained_stock_positions(self, callbacks, retain):
+        if retain is None:
+            return None
+        facts = tuple(callbacks.position_evidence.items())
+        if not facts:
+            return None
+        positions = []
+        for symbol, fact in facts:
+            positions.append(NativeStockPosition(
+                f"ALPACA:{fact.asset_id}", symbol, signed_decimal(fact.quantity), "USD",
+                await retain(fact.raw), fact.observed_at.isoformat().replace("+00:00", "Z"),
+                fact.received_at.isoformat().replace("+00:00", "Z"),
+            ))
+        evidence = json.dumps(dict(source="ALPACA_STOCK_CALLBACK", references=sorted(
+            position.raw_ref for position in positions)), sort_keys=True, separators=(",", ":")).encode()
+        retained = await retain(evidence)
+        latest = max(fact.observed_at for _, fact in facts).isoformat().replace("+00:00", "Z")
+        return NativeStockInventory("ALPACA_STOCK_CALLBACK", tuple(positions), False,
+            ("ALPACA_STOCK_CALLBACKS_PARTIAL",), latest, now_wire(), retained, provider_id="ALPACA")
+
     async def option_account_state(self, request, *, retain_lifecycle=None, resolve_contract=None):
         bound, account, raw = await self._option_bound(request, read_account=True)
+        stock_callbacks = self._stock_callbacks
         observed = now_wire()
         check(account.get("currency") == "USD", "Option account currency must be explicit USD")
         positions, orders = self._option_callback_facts(bound, observed)
@@ -422,9 +444,14 @@ class AlpacaOptionReads:
         if positions or orders:
             check(self._option_event_binding == bound and self._option_account_binding == bound,
                   'Callback scope changed during account projection')
-        source_hashes = sorted({item.raw_hash for item in (*positions, *orders)})
-        checkpoint = sha256(raw + ''.join(source_hashes).encode('ascii')).hexdigest()
+        stock_inventory = await self._retained_stock_positions(stock_callbacks, retain_lifecycle)
+        self._option_still_bound(bound)
+        check(stock_callbacks is self._stock_callbacks, "Stock callback connection changed during account projection")
+        source_hashes = {item.raw_hash for item in (*positions, *orders)}
+        if stock_inventory is not None:
+            source_hashes.add(stock_inventory.raw_ref)
+        checkpoint = sha256(raw + ''.join(sorted(source_hashes)).encode('ascii')).hexdigest()
         return OptionAccountState(bound.scope, str(uuid4()), observed, now_wire(), 'USD', signed_decimal(account['equity']),
             signed_decimal(account['cash']), bp, raw_bp, 'OPTIONS_BUYING_POWER' if bp is not None else 'UNKNOWN',
             checkpoint, tuple(exact), tuple(unresolved), open_refs, (), False, False, False, False, tuple(sorted(reasons)),
-            fee_quality_reasons=(FEES_INCOMPLETE,), result_source=SOURCE)
+            fee_quality_reasons=(FEES_INCOMPLETE,), result_source=SOURCE, stock_inventory=stock_inventory)
