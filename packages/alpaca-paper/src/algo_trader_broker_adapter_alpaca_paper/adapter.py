@@ -25,6 +25,7 @@ from algo_trader_broker_sdk import (
     PositionItem,
     RealTimePrice,
     StockOrderRequest,
+    SubmissionGate,
     TickByTickBidAsk,
     TickByTickLast,
     TickByTickMidPoint,
@@ -651,24 +652,18 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         from datetime import datetime, timezone
         from algo_trader_broker_sdk.options import OptionCancelRequest, OptionCancelAcknowledgement, OptionExecutionRequest, OptionScope
         from .options_codec import _uuid
-        from .options_orders import order_state
-        if type(request) is not OptionCancelRequest or type(original) is not OptionExecutionRequest:
-            raise BrokerContractError("Cancellation requires the typed request and retained original option command")
+        if type(request) is not OptionCancelRequest or type(original) is not OptionExecutionRequest or type(gate) is not SubmissionGate:
+            raise BrokerContractError("Cancellation requires the typed request, retained original option command and send gate")
         scope = OptionScope(**{name: getattr(request, name) for name in OptionScope.__dataclass_fields__})
         bound, _, _ = await self._option_bound(scope)
-        sink, event_binding = self._option_evidence_handler, self._option_event_binding
-        if any(getattr(original, field) != getattr(scope, field) for field in OptionScope.__dataclass_fields__):
+        if (any(getattr(original, field) != getattr(scope, field) for field in OptionScope.__dataclass_fields__)
+                or any(leg.binding.adapter_id != self.adapter_id for leg in original.legs)):
             raise BrokerContractError("Original option order belongs to another connection")
         parent = _uuid(request.parent_order_ref)
         await self.ensure_connected()
-        account = await self._backend.get_account()
-        if text(value(account, "id") or value(account, "account_number")) != bound.native_account_ref:
-            raise BrokerContractError("Alpaca native account changed before cancellation")
-        raw = await self._backend.get_option_resource("/v2/orders/" + parent, params={"nested": "true"})
-        if sink is not None:
-            await sink(OptionRawEvent(event_binding.scope, "ALPACA_ORDER_DETAIL", raw))
-        if order_state(original, raw).parent_order_ref != parent:
-            raise BrokerContractError("Cancellation parent differs from the original exact order")
+        await self._option_require_native_identity(bound)
+        # The send gate authorizes this parent against the immutable Orders
+        # command and retained native evidence. The DELETE is only a request.
         status = await self._backend.cancel_option_order_raw(parent, submission_gate=gate)
         return OptionCancelAcknowledgement(request.command_id, parent, status, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
 

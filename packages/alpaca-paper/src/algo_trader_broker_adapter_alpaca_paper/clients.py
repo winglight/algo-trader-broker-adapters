@@ -246,7 +246,7 @@ class AlpacaClients:
         return await self.cancel_order_raw(order_id, submission_gate=submission_gate)
 
     async def cancel_order_raw(self, order_id, *, submission_gate, native_preparation=None):
-        """A single DELETE acceptance; order status still comes from evidence reads."""
+        """A single DELETE acceptance; order status comes from pushed evidence."""
         import httpx
         from .options_codec import _uuid
         order_id = _uuid(order_id)
@@ -264,7 +264,7 @@ class AlpacaClients:
                             return "REQUESTED"
                         if response.status_code == 422:
                             return "NOT_CANCELABLE"
-                        raise BrokerOrderError("Cancellation needs reconciliation", code="broker_order_outcome_unknown")
+                        raise BrokerOrderError("Cancellation awaits its original order callback", code="broker_order_outcome_unknown")
                 except (httpx.HTTPError, TimeoutError):
                     raise BrokerOrderError("Cancellation outcome is unknown", code="broker_order_outcome_unknown") from None
                 finally:

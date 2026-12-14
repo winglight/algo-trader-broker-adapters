@@ -73,3 +73,58 @@ async def test_recovered_native_close_uses_original_command_and_actual_event_con
     with pytest.raises(BrokerContractError,match='only reduce'):
         await adapter.submit_option_order_guarded(opening,gate)
     assert backend.submit_option_order_raw.await_count==1
+
+
+@pytest.mark.asyncio
+async def test_option_cancellation_uses_exact_authorized_parent_without_order_reads():
+    from dataclasses import asdict
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+
+    from algo_trader_broker_adapter_alpaca_paper.clients import AlpacaClients
+    from algo_trader_broker_adapter_alpaca_paper.settings import AlpacaPaperSettings
+    from algo_trader_broker_sdk import SubmissionGate
+    from algo_trader_broker_sdk.options import BrokerOptionBinding, OptionCancelRequest, OptionExecutionRequest, OptionLegIntent
+
+    now = datetime.now(timezone.utc)
+    observed = now.isoformat().replace('+00:00', 'Z')
+    valid = (now + timedelta(seconds=10)).isoformat().replace('+00:00', 'Z')
+    scope = asdict(VERIFIED.scope)
+    parent = '00000000-0000-4000-8000-000000000002'
+    binding = BrokerOptionBinding('alpaca_paper', 'fixture', 'paper', VERIFIED.scope.account, 'opt_' + 'a'*64,
+        '00000000-0000-4000-8000-000000000001', 'SPY261027C00774000', None, observed, 'metadata')
+    original = OptionExecutionRequest(**scope, command_id='open', client_order_id='open', plan_hash='a'*64,
+        authorization_ref='original-permit', quote_snapshot_ref='quote', valid_until=valid, capability_revision='native',
+        groups=1, order_type='LMT', signed_limit='1.2', tif='DAY', max_slippage='0',
+        legs=(OptionLegIntent('L1', binding, 'BUY', 'OPEN', 1),))
+    request = OptionCancelRequest(**scope, command_id='cancel', parent_order_ref=parent,
+        authorization_ref='orders-cancel-authority', valid_until=valid)
+    seen = []
+    authorized = AsyncMock()
+    gate = SubmissionGate(authorized, lambda: None)
+
+    def respond(call):
+        seen.append((call.method, call.url.path))
+        if call.method == 'GET' and call.url.path == '/v2/account':
+            return httpx.Response(200, json={'id': VERIFIED.native_account_ref})
+        assert gate.consumed and call.method == 'DELETE' and call.url.path == '/v2/orders/' + parent
+        return httpx.Response(204)
+
+    backend = AlpacaClients(AlpacaPaperSettings('fixture', 'fixture'), option_http_transport=httpx.MockTransport(respond))
+    adapter = AlpacaPaperAdapter(dict(alpaca_api_key_id='fixture', alpaca_secret_key='fixture'), backend=backend)
+    adapter._connected, adapter._account_id = True, VERIFIED.native_account_ref
+    adapter.bind_option_account(VERIFIED)
+
+    with pytest.raises(BrokerContractError, match='send gate'):
+        await adapter.cancel_option_order_guarded(request, object(), original=original)
+    with pytest.raises(BrokerContractError, match='another connection'):
+        await adapter.cancel_option_order_guarded(request, gate, original=replace(original, expected_generation=2))
+    denied = SubmissionGate(AsyncMock(side_effect=RuntimeError('Orders rejected the exact parent')), lambda: None)
+    with pytest.raises(RuntimeError, match='Orders rejected'):
+        await adapter.cancel_option_order_guarded(request, denied, original=original)
+    assert seen == [('GET', '/v2/account')]
+    native = await adapter.cancel_option_order_guarded(request, gate, original=original)
+    assert native.parent_order_ref == parent and native.status == 'REQUESTED'
+    authorized.assert_awaited_once()
+    assert seen == [('GET', '/v2/account'), ('DELETE', '/v2/orders/' + parent)]
