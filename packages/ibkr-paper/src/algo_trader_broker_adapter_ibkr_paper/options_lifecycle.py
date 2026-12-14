@@ -217,20 +217,3 @@ async def read(adapter, request, *, state_store=None):
         return OptionActivityPage((), None, False, now_wire(), ("IB_LIFECYCLE_CALLBACK_UNAVAILABLE",))
 
     return await adapter._option_read(request, operation)
-
-
-async def import_statement(adapter, scope, raw, *, retain_evidence, resolve_contract, state_store):
-    check(retain_evidence is not None and resolve_contract is not None and state_store is not None,
-          "Flex import requires durable evidence, qualifications and statement storage")
-    async def operation(ib, bound):
-        accounts = adapter._flex_archive_accounts or frozenset({bound.native_account_ref})
-        check(bound.native_account_ref in accounts, "Flex account is outside the configured allowlist")
-        # Invalid XML is retained for audit but never becomes a financial event.
-        check(await retain_evidence(raw) == sha256(raw).hexdigest(), "Flex archive changed source file")
-        try:
-            document(raw, bound.native_account_ref, accounts)
-        except (ValueError, KeyError, TypeError):
-            raise BrokerContractError("Invalid Flex statement metadata") from None
-        return await parse(raw, account=bound.native_account_ref, accounts=accounts,
-            resolve_contract=resolve_contract, retain=retain_evidence, statement_store=state_store)
-    return await adapter._option_read(scope, operation)
