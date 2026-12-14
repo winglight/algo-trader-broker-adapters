@@ -5,6 +5,8 @@ from secrets import randbelow
 from algo_trader_broker_sdk import BrokerConnectionError
 from algo_trader_broker_sdk.options import check
 
+from .native_requests import connect_market_data_socket
+
 
 SEND_INTERVAL = 0.08
 
@@ -29,7 +31,7 @@ class OptionVolumeConnection:
             self._connection = None
 
     async def run(self, active, account, read):
-        from ib_async import IB, StartupFetch
+        from ib_async import IB
 
         loop = asyncio.get_running_loop()
         generation = self._generation
@@ -43,9 +45,8 @@ class OptionVolumeConnection:
             if ib is None or not ib.isConnected():
                 ib = IB()
                 try:
-                    await ib.connectAsync(active.client.host, active.client.port,
-                        clientId=300000000 + randbelow(100000000), timeout=2, readonly=True,
-                        fetchFields=StartupFetch(0))
+                    await connect_market_data_socket(ib, active.client.host, active.client.port,
+                        client_id=300000000 + randbelow(100000000), timeout=2)
                     check(generation == self._generation and account in ib.managedAccounts(),
                           'Option volume connection context changed')
                 except BaseException:

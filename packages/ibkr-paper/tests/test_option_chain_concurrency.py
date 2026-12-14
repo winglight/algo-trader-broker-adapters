@@ -47,6 +47,45 @@ def test_only_whole_session_research_bars_use_volume_slots(change):
 
 
 @pytest.mark.asyncio
+async def test_volume_connection_reuses_a_market_only_handshake(monkeypatch):
+    from algo_trader_broker_adapter_ibkr_paper.options_volume_connection import OptionVolumeConnection
+
+    ib = IB()
+    active = SimpleNamespace(client=SimpleNamespace(host='gateway', port=4004))
+    calls = []
+
+    async def handshake(host, port, client_id, *, timeout):
+        assert (host, port, timeout) == ('gateway', 4004, 2)
+        assert client_id != 0 and ib.wrapper.clientId == client_id
+        calls.append('handshake')
+
+    def unexpected_account_read(*args, **kwargs):
+        pytest.fail('A historical volume connection must not download positions, orders or executions')
+
+    monkeypatch.setattr('ib_async.IB', lambda: ib)
+    monkeypatch.setattr(ib.client, 'connectAsync', handshake)
+    monkeypatch.setattr(ib.client, 'isReady', lambda: True)
+    monkeypatch.setattr(ib, 'managedAccounts', lambda: ['owner'])
+    monkeypatch.setattr(ib, 'disconnect', lambda: calls.append('disconnect'))
+    monkeypatch.setattr(ib, 'connectAsync', unexpected_account_read)
+    for name in ('reqPositions', 'reqOpenOrders', 'reqAllOpenOrders', 'reqCompletedOrders', 'reqExecutions'):
+        monkeypatch.setattr(ib.client, name, unexpected_account_read)
+
+    async def read(connection):
+        assert connection is ib
+        calls.append('historical_volume')
+        return 'volume'
+
+    pool = OptionVolumeConnection()
+    try:
+        assert await pool.run(active, 'owner', read) == 'volume'
+        assert await pool.run(active, 'owner', read) == 'volume'
+    finally:
+        pool.close()
+    assert calls == ['handshake', 'historical_volume', 'historical_volume', 'disconnect']
+
+
+@pytest.mark.asyncio
 async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(monkeypatch):
     ib, adapter = IB(), IBKRPaperAdapter({})
     ids = count(1)

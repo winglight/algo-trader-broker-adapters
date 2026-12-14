@@ -337,10 +337,18 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
     loop = asyncio.get_running_loop()
 
     class FrozenSocket(IB):
-        async def connectAsync(self, host, port, **values):
+        def __init__(self):
+            super().__init__()
+            self.client.connectAsync = self.handshake
+            self.client.isReady = lambda: True
+
+        async def handshake(self, host, port, client_id, *, timeout):
             assert (host, port) == ('gateway', 4004)
-            assert values['readonly'] and values['clientId'] != 0 and not values['fetchFields']
+            assert client_id != 0 and self.wrapper.clientId == client_id and timeout > 0
             calls.append('connect')
+
+        async def connectAsync(self, *args, **kwargs):
+            pytest.fail('A quote socket must not run automatic account reads')
 
         def managedAccounts(self):
             return ('verified-account',)

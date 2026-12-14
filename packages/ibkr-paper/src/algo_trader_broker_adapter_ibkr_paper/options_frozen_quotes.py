@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from algo_trader_broker_sdk.options import OptionMarketSnapshot, OptionQuote, check
 
-from .native_requests import find_ticker_request, retain_quote_observations
+from .native_requests import connect_market_data_socket, find_ticker_request, retain_quote_observations
 from .options_greeks import GreekCapture, normalized_greeks
 from .options_quotes import amount, capture_observations, size
 from .options_reads import now_wire
@@ -18,7 +18,7 @@ FROZEN_FEED = 'IBKR_FROZEN'
 
 
 async def read_frozen_snapshot(active, bound, request, contracts, closed, *, timeout):
-    from ib_async import IB, StartupFetch
+    from ib_async import IB
 
     selected = [(binding, contract) for binding, contract in zip(request.bindings, contracts, strict=True)
                 if binding.canonical_id in closed]
@@ -61,9 +61,8 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
             async with asyncio.timeout(timeout):
                 # Changing the data type on the execution socket would affect
                 # live quote subscriptions on that connection.
-                await ib.connectAsync(active.client.host, active.client.port,
-                    clientId=100000000 + randbelow(100000000), timeout=min(timeout, 3),
-                    readonly=True, fetchFields=StartupFetch(0))
+                await connect_market_data_socket(ib, active.client.host, active.client.port,
+                    client_id=100000000 + randbelow(100000000), timeout=min(timeout, 3))
                 check(bound.native_account_ref in ib.managedAccounts(), 'IB frozen quote account changed')
                 ib.reqMarketDataType(2)
                 for binding, contract in selected:

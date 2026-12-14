@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 
+async def connect_market_data_socket(ib, host, port, *, client_id, timeout):
+    """Handshake without the high-level client's account initialization."""
+    # Supported ib_async releases can issue a positions request during
+    # IB.connectAsync even when StartupFetch is empty.
+    ib.wrapper.clientId = client_id
+    await ib.client.connectAsync(host, port, client_id, timeout=timeout)
+    if not ib.client.isReady():
+        raise ConnectionError("IB market-data socket is not ready after its handshake")
+
+
 def _key(key):
     from ib_async._requests import ReqIdKey, SingletonKey
 
