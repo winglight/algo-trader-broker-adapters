@@ -26,26 +26,20 @@ from .streams import (
 OPTION_DATA_BASE_URL = "https://data.alpaca.markets"
 
 
-def option_resource_kind(path):
-    """Log only fixed categories, never a native identifier, URL or query."""
-    fixed = {
-        "/v2/account": "ACCOUNT",
-        "/v2/account/activities": "ACCOUNT_ACTIVITIES",
-        "/v2/positions": "POSITIONS",
-        "/v2/orders": "ORDERS",
-        "/v2/options/contracts": "OPTION_CONTRACTS",
-    }
-    if path in fixed:
-        return fixed[path]
-    for prefix, kind in (("/v2/orders/", "ORDER_DETAIL"),
-                         ("/v2/options/contracts/", "OPTION_CONTRACT_DETAIL")):
-        if path.startswith(prefix) and path[len(prefix):] and not any(c in path[len(prefix):] for c in "/?#"):
-            return kind
-    return "OTHER"
+TRADING_READS = {
+    "/v2/account": "ACCOUNT",
+    "/v2/calendar": "CALENDAR",
+    "/v2/options/contracts": "OPTION_CONTRACTS",
+}
+MARKET_READS = {
+    "/v1beta1/options/snapshots": "OPTION_SNAPSHOTS",
+    "/v1beta1/options/bars": "OPTION_BARS",
+    "/v1beta1/options/trades": "OPTION_TRADES",
+}
 
 
 class AlpacaClients:
-    """Small async facade around alpaca-py and the documented activities REST API."""
+    """Async facade for native order writes, account balances and market data."""
 
     def __init__(self, settings: AlpacaPaperSettings, *, option_http_transport=None) -> None:
         self.settings = settings
@@ -275,6 +269,10 @@ class AlpacaClients:
         import httpx
         from algo_trader_broker_sdk import BrokerCapabilityError
 
+        kind = (MARKET_READS if data else TRADING_READS).get(path)
+        if kind is None:
+            raise BrokerCapabilityError('This Alpaca resource is outside the account and market read contract',
+                code='ALPACA_RESOURCE_NOT_ALLOWED')
         pacing = self._option_read_pacing[data]
         async with pacing.slot(), self._semaphore:
             client = self._option_read_clients.get(data)
@@ -307,7 +305,7 @@ class AlpacaClients:
                 # failures; this does not retry or cache a native response.
                 raise BrokerConnectionError("Alpaca option read failed", details={
                     "operation": "option_data_read" if data else "option_trading_read",
-                    "resource_kind": option_resource_kind(path),
+                    "resource_kind": kind,
                     "error_type": type(exc).__name__,
                     "status_code": getattr(getattr(exc, "response", None), "status_code", None),
                 }) from None
@@ -315,29 +313,6 @@ class AlpacaClients:
     async def cancel_order(self, order_id: str) -> None:
         self._load()
         await self._call("cancel_order", self._trading.cancel_order_by_id, order_id)
-
-    async def get_option_activity_page(self, request) -> bytes:
-        """One bounded, unfiltered native page; the Runner owns continuation.
-
-        Never use response.json(), the legacy FILL-only scanner, redirects, or
-        a new credential/base-URL setting for this acquisition path.
-        """
-        params = {"after": request.range_start, "until": request.range_end,
-                  "direction": "asc", "page_size": 100}
-        if request.cursor is not None: params["page_token"] = request.cursor
-        return await self._get_option_raw("/v2/account/activities", params)
-
-    async def get_option_order_evidence(self, request) -> bytes:
-        from .options_codec import _uuid
-        return await self._get_option_raw("/v2/orders/" + _uuid(request.order_id), {"nested": "true"})
-
-    async def _get_option_raw(self, path, params) -> bytes:
-        # Activity/order evidence shares the same actual Trading API quota as
-        # balances/positions. Preserve original bounded bytes and one attempt.
-        raw = await self.get_option_resource(path, params=params)
-        if not raw:
-            raise BrokerConnectionError('Alpaca activity page is empty, not an empty JSON array')
-        return raw
 
     async def get_bars(
         self,

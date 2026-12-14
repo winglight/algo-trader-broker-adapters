@@ -33,44 +33,28 @@ async def test_connection_change_rejects_even_cached_native_identity():
 
 
 @pytest.mark.asyncio
-async def test_financial_collections_run_concurrently_and_keep_oldest_native_clock(monkeypatch):
+async def test_financial_observation_keeps_native_scope_while_awaiting_funds():
     import asyncio
     import json
-    from hashlib import sha256
-    from algo_trader_broker_adapter_alpaca_paper import AlpacaPaperAdapter
+    from dataclasses import replace
+    from .test_option_account_metadata_cache import account
     from .test_option_raw_events import VERIFIED
 
-    started = set()
-    all_started = asyncio.Event()
-    position_done, account_done = asyncio.Event(), asyncio.Event()
-    account = dict(id=VERIFIED.native_account_ref, currency='USD', equity='1000',
-        cash='1000', options_buying_power='1000')
-    async def read(path, **kwargs):
-        started.add(path)
-        if len(started) == 3:
-            all_started.set()
-        await asyncio.wait_for(all_started.wait(), 1)
-        if path == '/v2/positions':
-            position_done.set()
-            return b'[]'
-        if path == '/v2/account':
-            await position_done.wait()
-            await asyncio.sleep(0)
-            account_done.set()
-            return json.dumps(account).encode()
-        await account_done.wait()
-        await asyncio.sleep(0)
-        return b'[]'
-    backend = N(get_option_resource=AsyncMock(side_effect=read))
-    adapter = AlpacaPaperAdapter(dict(alpaca_api_key_id='fixture', alpaca_secret_key='fixture'), backend=backend)
-    adapter._connected, adapter._account_id = True, VERIFIED.native_account_ref
-    adapter.bind_option_account(VERIFIED)
-    clocks = iter(['2026-10-21T00:00:01Z','2026-10-21T00:00:02Z',
-        '2026-10-21T00:00:03Z','2026-10-21T00:00:04Z'])
-    monkeypatch.setattr('algo_trader_broker_adapter_alpaca_paper.options_reads.now_wire', lambda: next(clocks))
-    state, bound, raw = await adapter._option_account_snapshot(VERIFIED.scope,
-        retain_evidence=AsyncMock(return_value=sha256(b'[]').hexdigest()))
-    assert started == {'/v2/account','/v2/positions','/v2/orders'}
-    assert state.observed_at == '2026-10-21T00:00:01Z'
-    assert state.received_at == '2026-10-21T00:00:04Z'
-    assert state.cash_available == '1000' and bound == VERIFIED and raw == b'[]'
+    started, release = asyncio.Event(), asyncio.Event()
+    adapter, backend, _ = await account()
+
+    async def read(path):
+        assert path == '/v2/account'
+        started.set()
+        await release.wait()
+        return json.dumps({'id':VERIFIED.native_account_ref}).encode()
+
+    backend.get_option_resource.side_effect = read
+    pending = asyncio.create_task(adapter.option_account_state(VERIFIED.scope))
+    await started.wait()
+    next_scope = replace(VERIFIED.scope, expected_generation=VERIFIED.scope.expected_generation+1)
+    adapter.bind_option_account(replace(VERIFIED, scope=next_scope))
+    release.set()
+    with pytest.raises(BrokerContractError, match='connection changed'):
+        await pending
+    backend.get_option_resource.assert_awaited_once_with('/v2/account')

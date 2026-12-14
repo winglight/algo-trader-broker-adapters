@@ -16,12 +16,12 @@ async def test_read_connections_are_reused_but_every_native_response_is_captured
     try:
         assert await client.get_option_resource('/v2/account') == b'1'
         trading = client._option_read_clients[False]
-        assert await client.get_option_resource('/v2/positions') == b'2'
+        assert await client.get_option_resource('/v2/calendar') == b'2'
         assert client._option_read_clients[False] is trading and not trading.is_closed
         assert await client.get_option_resource('/v1beta1/options/snapshots', data=True) == b'3'
         assert len(client._option_read_clients) == 2
         assert reads == [('paper-api.alpaca.markets', '/v2/account'),
-                         ('paper-api.alpaca.markets', '/v2/positions'),
+                         ('paper-api.alpaca.markets', '/v2/calendar'),
                          ('data.alpaca.markets', '/v1beta1/options/snapshots')]
     finally:
         pools = list(client._option_read_clients.values())
@@ -50,13 +50,8 @@ async def test_failed_read_keeps_only_typed_status_and_never_retries_or_exposes_
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path,kind', [
     ('/v2/account', 'ACCOUNT'),
-    ('/v2/account/activities', 'ACCOUNT_ACTIVITIES'),
-    ('/v2/positions', 'POSITIONS'),
-    ('/v2/orders', 'ORDERS'),
+    ('/v2/calendar', 'CALENDAR'),
     ('/v2/options/contracts', 'OPTION_CONTRACTS'),
-    ('/v2/orders/private-order-id', 'ORDER_DETAIL'),
-    ('/v2/options/contracts/private-option-symbol', 'OPTION_CONTRACT_DETAIL'),
-    ('/unrecognized/private-account-id', 'OTHER'),
 ])
 async def test_failed_native_read_classifies_resource_without_retaining_private_input(path, kind):
     calls = []

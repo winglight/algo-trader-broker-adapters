@@ -5,9 +5,7 @@ reads are evidence, not Paper certification or an execution authorization.
 """
 
 from collections import OrderedDict, deque
-import asyncio
 import re
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -15,11 +13,10 @@ from uuid import uuid4
 
 from algo_trader_broker_sdk import BrokerContractError
 from algo_trader_broker_sdk.options import (
-    ActivityQuery, BrokerOptionBinding, ContractPage, OptionContract, OptionContractKey, OptionContractQuery,
+    ActivityQuery, OptionActivityPage, BrokerOptionBinding, ContractPage, OptionContract, OptionContractKey, OptionContractQuery,
     OptionMarketSnapshot, OptionQuote, OptionScope, QualificationBatch, QualificationRequest,
     QualificationResult, SnapshotRequest, check, option_contract_id, timestamp,
 )
-from .account_identity import stock_inventory, stock_position
 from algo_trader_broker_sdk.options_account import (
     NativeBuyingPower, NativeOrderReference,
     OptionAccountPermissions, OptionAccountPosition, OptionAccountState, UnresolvedOptionPosition,
@@ -28,6 +25,7 @@ from algo_trader_broker_sdk.options_capabilities import OptionCapabilities, Opti
 
 from .options_codec import _decimal, _time, _uuid
 from .raw_stream import decode_native
+from .option_callbacks import FEES_INCOMPLETE, LIFECYCLE_INCOMPLETE, ORDERS_INCOMPLETE, POSITIONS_INCOMPLETE, SOURCE
 from ._version import VERSION as ADAPTER_VERSION
 
 STRUCTURE_LIMITS = {
@@ -329,10 +327,8 @@ class AlpacaOptionReads:
             ('LONG_CALL', 'LONG_PUT', 'CASH_SECURED_PUT') if level == 2 else
             ('CASH_SECURED_PUT',) if level == 1 else ())
         bp = "OPTIONS_BUYING_POWER" if account.get("options_buying_power") is not None else "UNKNOWN"
-        lifecycle = getattr(self, "_option_lifecycle_observed", None)
-        lifecycle_read = lifecycle is not None and lifecycle[0] == bound.scope and 0 <= (timestamp(observed) - timestamp(lifecycle[1])).total_seconds() < 30
         return OptionAccountPermissions(bound.scope, approval, None if level is None else str(level), structures,
-            trading, "ALLOWED" if entitled else "UNKNOWN", "SUPPORTED" if lifecycle_read else "UNKNOWN", bp, observed,
+            trading, "ALLOWED" if entitled else "UNKNOWN", "UNKNOWN", bp, observed,
             (timestamp(observed) + timedelta(seconds=30)).isoformat().replace("+00:00", "Z"), sha256(raw).hexdigest(),
             (), approval_authority="ACCOUNT_OBSERVATION", trading_authority="ACCOUNT_OBSERVATION",
             advisory_reason_codes=(() if entitled else ("OPRA_ENTITLEMENT_UNOBSERVED",)))
@@ -343,162 +339,92 @@ class AlpacaOptionReads:
         implemented = OptionCapability("IMPLEMENTED", (), ())
         unavailable = OptionCapability("UNSUPPORTED", ("NOT_IMPLEMENTED",), ())
         no_history_quotes = OptionCapability("UNSUPPORTED", ("PROVIDER_HISTORY_QUOTES_UNAVAILABLE",), ())
-        return OptionCapabilities(bound.scope, self.adapter_id, ADAPTER_VERSION, "alpaca-options-reads-11", observed,
+        no_lifecycle = OptionCapability("UNSUPPORTED", (LIFECYCLE_INCOMPLETE,), ())
+        return OptionCapabilities(bound.scope, self.adapter_id, ADAPTER_VERSION, "alpaca-options-callbacks-12", observed,
             (timestamp(observed) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"), implemented, implemented,
-            implemented, implemented, no_history_quotes, implemented, implemented, unavailable, unavailable, implemented,
+            implemented, implemented, no_history_quotes, implemented, no_lifecycle, unavailable, unavailable, implemented,
             implemented, ("OPRA", "INDICATIVE"), tuple(OptionShapeCapability(shape, "NATIVE", implemented,
                 legs, ratio, "0.01", False, legs > 1, False, False) for shape, (legs, ratio) in STRUCTURE_LIMITS.items()),
             default_feed=self._settings.options_feed or "INDICATIVE",
             history_feeds=("provider_native",), default_history_feed="provider_native")
 
     async def reconcile_options(self, request, *, resolve_order=None):
-        from .options_reconciliation import reconcile
-        return await reconcile(self, request, resolve_order=resolve_order)
+        from algo_trader_broker_sdk.options import ReconcileOptionsRequest
+        return await self._unsupported_option_operation(request, ReconcileOptionsRequest, "OPTION_RECONCILIATION_RETIRED")
 
     async def option_lifecycle_events(self, request, *, retain_evidence=None, lifecycle_state=None):
-        from .options_lifecycle import read
-        return await read(self, request, retain_evidence=retain_evidence, lifecycle_state=lifecycle_state)
-
-    async def option_account_state(self, request, *, retain_lifecycle=None, lifecycle_state=None):
-        activities, lifecycle_events, unresolved, cursor = None, [], [], None
-        cash_executions = None
-        cash_advisories = set()
-        if retain_lifecycle is not None:
-            seen = set()
-            for _ in range(100):
-                activities = await self.option_lifecycle_events(ActivityQuery(**{name: getattr(request, name)
-                    for name in OptionScope.__dataclass_fields__}, since=None, cursor=cursor, limit=100),
-                    retain_evidence=retain_lifecycle, lifecycle_state=lifecycle_state)
-                lifecycle_events.extend(activities.events)
-                unresolved.extend(activities.unresolved_refs)
-                cursor = activities.next_cursor
-                if cursor is None: break
-                check(cursor not in seen, "Lifecycle pagination did not advance")
-                seen.add(cursor)
-            from .options_cash_activities import read as read_cash
-            cash_executions = await read_cash(self, request, retain_evidence=retain_lifecycle,
-                advisory_reasons=cash_advisories)
-        # Read money after booked activities; Risk additionally matches every
-        # retained native order/asset/execution before removing duplicate funds.
-        state, _, _ = await self._option_account_snapshot(request, retain_evidence=retain_lifecycle)
-        if activities is not None:
-            reasons = state.quality_reasons
-            if cursor is not None: reasons += ("LIFECYCLE_PAGE_INCOMPLETE",)
-            if unresolved: reasons += ("LIFECYCLE_RECORDS_UNRESOLVED",)
-            state = replace(state, activities=tuple(lifecycle_events),
-                quality_reasons=tuple(sorted(set(reasons) | cash_advisories)),
-                advisory_quality_reasons=(tuple(sorted(set(state.advisory_quality_reasons or ()) | cash_advisories))
-                    if cash_advisories else state.advisory_quality_reasons),
-                cash_executions=cash_executions)
-        return state
-
-    async def _option_current_account(self, request):
+        check(type(request) is ActivityQuery, "Lifecycle query must be scoped")
         await self._option_bound(request)
-        async def captured(awaitable):
-            result = await awaitable
-            return result, now_wire()
-        reads = await asyncio.gather(
-            captured(self._option_bound(request, read_account=True)),
-            captured(self._backend.get_option_resource("/v2/positions")),
-            captured(self._backend.get_option_resource("/v2/orders", params=dict(status="open", limit=500, nested="true"))),
-            return_exceptions=True)
-        for result in reads:
-            if isinstance(result, BaseException):
-                raise result
-        return reads
+        return OptionActivityPage((), None, False, now_wire(), (LIFECYCLE_INCOMPLETE,))
+
+    def _option_callback_facts(self, bound, observed):
+        if self._option_event_binding != bound or self._option_account_binding != bound:
+            return (), ()
+        cache = self._option_callbacks
+        ceiling = timestamp(observed)
+        return (tuple(value for value in cache.positions.values() if timestamp(value.as_of) <= ceiling),
+                tuple(value for value in cache.open_orders() if timestamp(value.as_of) <= ceiling))
 
     async def option_account_display(self, request):
-        ((bound, account, _), account_at), (position_raw, positions_at), (order_raw, orders_at) = (
-            await self._option_current_account(request))
-        positions, orders = decode_native(position_raw), decode_native(order_raw)
-        option_positions = [dict(provider_contract_id=item['asset_id'], symbol=item['symbol'],
-            signed_contracts=signed_decimal(-Decimal(item['qty']).copy_abs() if item['side'] == 'short' else item['qty']),
-            average_cost=item.get('avg_entry_price'), currency=account['currency'], broker_as_of=positions_at)
-            for item in positions if item.get('asset_class') == 'us_option']
-        option_orders = [dict(broker_order_id=item['id'], symbol=item.get('symbol'), status=item.get('status'),
-            asset_type=item.get('asset_class') or 'mleg') for item in orders
-            if item.get('asset_class') == 'us_option' or item.get('order_class') == 'mleg']
-        self._option_still_bound(bound)
-        return dict(as_of=min(account_at, positions_at, orders_at), received_at=now_wire(), currency=account['currency'],
+        bound, account, _ = await self._option_bound(request, read_account=True)
+        observed = now_wire()
+        positions, orders = self._option_callback_facts(bound, observed)
+        return dict(as_of=observed, received_at=now_wire(), currency=account['currency'],
             equity_cash=account.get('equity'), cash_available=account.get('cash'),
-            option_buying_power=account.get('options_buying_power'), positions=option_positions, open_orders=option_orders,
-            positions_complete=True, orders_complete=len(orders) < 500,
-            quality_reasons=['OPEN_ORDER_PAGE_INCOMPLETE'] if len(orders) >= 500 else [])
+            option_buying_power=account.get('options_buying_power'), positions=[
+                dict(provider_contract_id=item.asset_id, symbol=item.symbol, signed_contracts=str(item.contracts),
+                    average_cost=None, currency=account['currency'], broker_as_of=item.as_of)
+                for item in positions if item.contracts],
+            open_orders=[dict(broker_order_id=item.identity, symbol=item.symbol, status=item.status,
+                asset_type=item.asset_type) for item in orders], positions_complete=False, orders_complete=False,
+            quality_reasons=[POSITIONS_INCOMPLETE, ORDERS_INCOMPLETE])
 
-    async def _option_account_snapshot(self, request, *, retain_evidence=None):
-        reads = await self._option_current_account(request)
-        ((bound, account, account_raw), account_at), (position_raw, positions_at), (order_raw, orders_at) = reads
+    async def option_account_state(self, request, *, retain_lifecycle=None, resolve_contract=None):
+        bound, account, raw = await self._option_bound(request, read_account=True)
+        observed = now_wire()
         check(account.get("currency") == "USD", "Option account currency must be explicit USD")
-        positions, orders = decode_native(position_raw), decode_native(order_raw)
-        check(type(positions) is list and type(orders) is list, "Native account collections are invalid")
-        check(len(positions) <= 10000, "Native positions exceed account evidence bound")
-        pos_hash = self._remember_option_read(position_raw)
-        if retain_evidence is not None:
-            check(await retain_evidence(position_raw) == pos_hash, "Position archive changed native collection")
-        self._remember_option_read(order_raw)
-        exact, unresolved, observed = [], [], min(account_at, positions_at, orders_at)
-        stocks, stock_reasons = [], [] if retain_evidence is not None else ["STOCK_RAW_ARCHIVE_UNAVAILABLE"]
-        for position in positions:
-            asset_class = position.get("asset_class")
-            if asset_class == "us_equity":
-                try:
-                    check(position.get('currency','USD') == 'USD', 'Native US equity currency differs')
-                    quantity = signed_decimal(position['qty'])
-                    if position.get('side') == 'short' and Decimal(quantity) > 0:
-                        quantity = '-' + quantity
-                    check(position.get('side') in {'long','short'} and
-                        (Decimal(quantity) == 0 or (Decimal(quantity) < 0) == (position['side'] == 'short')),
-                        'Native stock quantity and direction disagree')
-                    stocks.append(stock_position('ALPACA:' + _uuid(position['asset_id']), position['symbol'],
-                        quantity, 'USD', pos_hash, observed, observed))
-                except (BrokerContractError, KeyError, ValueError, TypeError, InvalidOperation):
-                    stock_reasons.append('STOCK_POSITION_UNRESOLVED')
+        positions, orders = self._option_callback_facts(bound, observed)
+        exact, unresolved = [], []
+        reasons = {POSITIONS_INCOMPLETE, ORDERS_INCOMPLETE, LIFECYCLE_INCOMPLETE}
+        for item in positions:
+            if item.contracts is None:
+                reasons.add('ALPACA_POSITION_QUANTITY_UNKNOWN')
                 continue
-            if asset_class == "crypto": continue
-            if asset_class != 'us_option':
-                stock_reasons.append('STOCK_ASSET_CLASS_UNRESOLVED')
-            native_id, symbol = _uuid(position["asset_id"]), position["symbol"]
-            quantity = signed_decimal(position["qty"])
-            if position.get("side") == "short" and Decimal(quantity) > 0: quantity = "-" + quantity
-            reason = "CONTRACT_METADATA_UNRESOLVED"
+            if item.contracts == 0:
+                continue
+            cached = getattr(self, '_option_catalog', {}).get(item.asset_id)
             try:
-                check(asset_class == "us_option", "Unclassified native asset")
-                cached = getattr(self, '_option_catalog', {}).get(native_id)
-                if cached is not None:
-                    try:
-                        self._validate_option_bindings(bound, (cached[0],))
-                    except BrokerContractError:
-                        cached = None
-                if cached is None:
-                    raw = await self._backend.get_option_resource("/v2/options/contracts/" + native_id)
-                    self._remember_option_read(raw)
-                    item = decode_native(raw)
-                    contract = contract_from_native(item)
-                    binding = self._remember_contract(bound.scope, item, contract, raw, now_wire())
+                if cached is None and resolve_contract is not None:
+                    qualification = await resolve_contract(item.asset_id, item.symbol)
+                    check(qualification.status == 'EXACT', 'Callback position has no exact qualification')
+                    binding, contract = qualification.binding, qualification.contract
+                elif cached is not None:
+                    binding, contract, _ = cached
                 else:
-                    binding, contract, item = cached
-                check(item["id"] == native_id and item["symbol"] == symbol, "Position and native contract disagree")
-                contracts = whole(Decimal(quantity).copy_abs()) * (-1 if Decimal(quantity) < 0 else 1)
-                check(position.get("side") == ("short" if contracts < 0 else "long"), "Position direction is invalid")
-                cost = None if position.get("cost_basis") is None else signed_decimal(position["cost_basis"])
-                unit = "CASH_TOTAL" if cost is not None and Decimal(cost) * contracts >= 0 else "UNKNOWN"
-                exact.append(OptionAccountPosition(contract, binding, native_id, contracts, cost, unit, pos_hash, pos_hash, observed, observed))
-            except (BrokerContractError, KeyError, ValueError, TypeError, InvalidOperation):
-                unresolved.append(UnresolvedOptionPosition(native_id, native_id, asset_class or "UNKNOWN", quantity,
-                    pos_hash, pos_hash, (reason,)))
+                    binding = contract = None
+                check(binding is not None and contract is not None and
+                      (binding.account_scope, binding.environment, binding.adapter_id, binding.broker_contract_id,
+                       binding.local_symbol) == (bound.scope.account, bound.scope.environment, self.adapter_id,
+                                                 item.asset_id, item.symbol), 'Callback position has no exact qualification')
+                exact.append(OptionAccountPosition(contract, binding, item.asset_id, item.contracts, None,
+                    'UNKNOWN', item.raw_hash, item.raw_hash, item.as_of, item.received_at))
+            except BrokerContractError:
+                unresolved.append(UnresolvedOptionPosition(item.asset_id, item.asset_id, 'us_option', str(item.contracts),
+                    item.raw_hash, item.raw_hash, ('CONTRACT_METADATA_UNRESOLVED',)))
+        if unresolved:
+            reasons.add('UNRESOLVED_OPTION_POSITIONS')
         raw_bp = tuple(NativeBuyingPower(name, signed_decimal(account[name])) for name in (
-            "buying_power", "regt_buying_power", "daytrading_buying_power", "non_marginable_buying_power", "options_buying_power") if account.get(name) is not None)
-        bp = None if account.get("options_buying_power") is None else signed_decimal(account["options_buying_power"])
-        open_refs = tuple(NativeOrderReference("ALPACA_ORDER_UUID", _uuid(order["id"])) for order in orders)
-        received = now_wire()
+            'buying_power', 'regt_buying_power', 'daytrading_buying_power', 'non_marginable_buying_power',
+            'options_buying_power') if account.get(name) is not None)
+        bp = None if account.get('options_buying_power') is None else signed_decimal(account['options_buying_power'])
+        open_refs = tuple(NativeOrderReference('ALPACA_ORDER_UUID', item.identity) for item in orders)
         self._option_still_bound(bound)
-        checkpoint = sha256(account_raw + position_raw + order_raw).hexdigest()
-        reasons = ()
-        if len(orders) >= 500: reasons += ("OPEN_ORDER_PAGE_INCOMPLETE",)
-        if unresolved: reasons += ("UNRESOLVED_OPTION_POSITIONS",)
-        state = OptionAccountState(bound.scope, str(uuid4()), observed, received, "USD", signed_decimal(account["equity"]),
-            signed_decimal(account["cash"]), bp, raw_bp, "OPTIONS_BUYING_POWER" if bp is not None else "UNKNOWN",
-            checkpoint, tuple(exact), tuple(unresolved), open_refs, (), True, len(orders) < 500, False, False, reasons,
-            stock_inventory=stock_inventory('ALPACA_POSITIONS',tuple(stocks),not stock_reasons,
-                tuple(sorted(set(stock_reasons))),observed,received,pos_hash))
-        return state, bound, order_raw
+        if positions or orders:
+            check(self._option_event_binding == bound and self._option_account_binding == bound,
+                  'Callback scope changed during account projection')
+        source_hashes = sorted({item.raw_hash for item in (*positions, *orders)})
+        checkpoint = sha256(raw + ''.join(source_hashes).encode('ascii')).hexdigest()
+        return OptionAccountState(bound.scope, str(uuid4()), observed, now_wire(), 'USD', signed_decimal(account['equity']),
+            signed_decimal(account['cash']), bp, raw_bp, 'OPTIONS_BUYING_POWER' if bp is not None else 'UNKNOWN',
+            checkpoint, tuple(exact), tuple(unresolved), open_refs, (), False, False, False, False, tuple(sorted(reasons)),
+            fee_quality_reasons=(FEES_INCOMPLETE,), result_source=SOURCE)

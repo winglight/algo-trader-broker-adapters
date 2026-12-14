@@ -51,7 +51,8 @@ from .mapping import (
 from .settings import AlpacaPaperSettings
 from ._version import VERSION
 from .raw_stream import CapturedTradeFrame, decode_native
-from .options_reads import AlpacaOptionReads
+from .options_reads import AlpacaOptionReads, now_wire
+from .option_callbacks import OptionCallbacks
 from .stock_callbacks import StockCallbacks, WORKING
 
 
@@ -81,6 +82,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         self._reconnect_reason: str | None = None
         self._account_id: str | None = None
         self._stock_callbacks = StockCallbacks()
+        self._option_callbacks = OptionCallbacks()
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
         self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
         self._account_update_handler: Callable[[list[AccountSummaryItem]], Awaitable[None]] | None = None
@@ -129,14 +131,20 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
                 self._backend.set_raw_trade_handler(None)
                 self._option_event_binding = None
                 self._option_evidence_handler = None
+                self._option_callbacks = OptionCallbacks()
             return
         if (context.broker != "ALPACA" or context.scope.environment != self._settings.environment
                 or context.native_account_ref != self._account_id or not self._connected):
             raise BrokerContractError("Raw option event account does not match the connected Alpaca account")
         if not callable(getattr(self._backend, "set_raw_trade_handler", None)):
             raise unsupported("raw_option_events")
+        if self._option_event_binding != context:
+            self._option_callbacks = OptionCallbacks()
+        callbacks = self._option_callbacks
 
         async def retain(raw):
+            received = now_wire()
+            data = None
             native_id = None
             try:
                 message = decode_native(raw)
@@ -147,6 +155,8 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             except (ValueError, AttributeError, UnicodeError, RecursionError):
                 pass  # The original malformed bytes still need a receipt.
             await handler(OptionRawEvent(context.scope, "ALPACA_TRADE_UPDATES", raw, native_id, delivery='PUSH'))
+            if callbacks is self._option_callbacks and self._option_event_binding == context:
+                callbacks.observe(data, raw, received)
 
         self._option_event_binding = context
         self._option_evidence_handler = handler
@@ -176,41 +186,16 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         return execution_identity(origin, execution_id, order_namespace)
 
     async def read_option_order_evidence(self, request):
-        from algo_trader_broker_sdk.options import OptionScope
         from algo_trader_broker_sdk.options_events import OptionNativeOrderQuery
-        from .options_codec import _uuid
-        if type(request) is not OptionNativeOrderQuery:
-            raise BrokerContractError("Native order evidence needs a scoped query")
-        _uuid(request.order_id)
-        scope = OptionScope(**{name: getattr(request, name) for name in OptionScope.__dataclass_fields__})
-        bound = self._option_event_binding
-        if (bound is None or bound.scope != scope or bound.broker != "ALPACA" or scope.environment != self._settings.environment
-                or not self._connected or bound.native_account_ref != self._account_id):
-            raise BrokerContractError("Native order query differs from verified account")
-        raw = await self._backend.get_option_order_evidence(request)
-        return OptionRawEvent(scope, "ALPACA_ORDER_DETAIL", raw, request.order_id)
+        return await self._unsupported_option_operation(request, OptionNativeOrderQuery, "OPTION_ORDER_DOWNLOAD_RETIRED")
 
     async def read_option_activity_page(self, request):
-        from algo_trader_broker_sdk.options import OptionScope
-        from algo_trader_broker_sdk.options_backfill import OptionActivityScanPage, OptionRawActivityPage
-        from .options_backfill import SOURCE
-        if type(request) is not OptionActivityScanPage:
-            raise BrokerContractError("Activity acquisition requires a typed scoped query")
-        scope = OptionScope(**{name: getattr(request, name) for name in OptionScope.__dataclass_fields__})
-        bound = self._option_event_binding
-        if (bound is None or bound.scope != scope or bound.broker != "ALPACA" or scope.environment != self._settings.environment
-                or not self._connected or bound.native_account_ref != self._account_id):
-            raise BrokerContractError("Activity query does not match the verified Alpaca account")
-        # Return the captured query even if the connection changes in flight.
-        # Runner retains historical raw proof, then fences cursor advancement.
-        raw = await self._backend.get_option_activity_page(request)
-        return OptionRawActivityPage(request, SOURCE, raw)
+        from algo_trader_broker_sdk.options_backfill import OptionActivityScanPage
+        return await self._unsupported_option_operation(request, OptionActivityScanPage, "OPTION_ACTIVITY_DOWNLOAD_RETIRED")
 
     def option_recovery_policy(self):
         from algo_trader_broker_sdk.options_backfill import OptionRecoveryPolicy
-        return OptionRecoveryPolicy("ACTIVITY_PAGES", "ALPACA_ACCOUNT_ACTIVITIES",
-            "ALPACA_ACTIVITY_FILL", "ALPACA_ORDER_DETAIL", "FILL",
-            financial_activity_types=('FEE', 'OPEXC', 'OPASN', 'OPEXP', 'OPTRD'))
+        return OptionRecoveryPolicy("NONE")
 
     def index_option_activity_page(self, page):
         from .options_backfill import index_activity_page
@@ -634,6 +619,7 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         scope = OptionScope(**{name: getattr(request, name) for name in OptionScope.__dataclass_fields__})
         bound, _, _ = await self._option_bound(scope)
         sink, event_binding = self._option_evidence_handler, self._option_event_binding
+        callbacks = self._option_callbacks
         if bound != self._option_account_binding and not all(leg.position_effect == 'CLOSE' for leg in request.legs):
             raise BrokerContractError('A recovered option scope can only reduce exposure')
         await self.ensure_connected()
@@ -646,7 +632,10 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             raise
         if sink is not None:
             await sink(OptionRawEvent(event_binding.scope, "ALPACA_ORDER_DETAIL", raw))
-        return order_state(request, raw)
+        state = order_state(request, raw)
+        if sink is not None and callbacks is self._option_callbacks and event_binding == self._option_event_binding:
+            callbacks.observe({'order': decode_native(raw)}, raw, now_wire())
+        return state
 
     async def cancel_option_order_guarded(self, request, gate, *, original):
         from datetime import datetime, timezone
