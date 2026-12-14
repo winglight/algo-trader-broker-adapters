@@ -7,7 +7,7 @@ from algo_trader_broker_adapter_ccxt_crypto.client import OKXDemoClient, _exchan
 from algo_trader_broker_adapter_ccxt_crypto.settings import CCXTCryptoSettings
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError
 
-from .fakes import settings
+from .fakes import BALANCE, settings
 
 
 class FakeExchange:
@@ -163,6 +163,39 @@ def test_client_isolates_rest_and_websocket_boundaries() -> None:
     assert websocket_exchange.closed is True
     assert bar_websocket_exchange.closed is True
     assert private_websocket_exchange.closed is True
+
+
+@pytest.mark.asyncio
+async def test_pinned_ccxt_demultiplexes_spot_receipts_without_a_network_connection():
+    pytest.importorskip("ccxt.pro")
+    client = OKXDemoClient(parsed_settings())
+
+    class Receiver:
+        def resolve(self, payload, subscription):
+            assert subscription == "account"
+
+    exchange = client.private_ws_exchange
+    receiver = Receiver()
+    receipt = {"event": "subscribe", "arg": {"channel": "orders", "instType": "SPOT"}}
+    one = {**BALANCE["info"], "lastPage": False}
+    two = {**BALANCE["info"], "curPage": 2}
+    try:
+        exchange.handle_message(receiver, {**receipt, "arg": {"channel": "orders", "instType": "SWAP"}})
+        assert not client._spot_orders_subscribed.is_set()
+        exchange.handle_message(receiver, receipt)
+        await asyncio.wait_for(client.wait_spot_order_subscription(), timeout=0.2)
+        exchange.handle_message(receiver, one)
+        exchange.handle_message(receiver, two)
+        assert await client.watch_balance() == {"info": one}
+        assert await client.watch_balance() == {"info": two}
+        await client.close_private_stream()
+        exchange.handle_message(receiver, receipt)
+        exchange.handle_message(receiver, one)
+        assert client.private_ws_exchange is not exchange
+        assert not client._spot_orders_subscribed.is_set()
+        assert not client._account_frames
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

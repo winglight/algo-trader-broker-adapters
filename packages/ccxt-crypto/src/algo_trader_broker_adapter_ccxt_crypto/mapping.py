@@ -329,12 +329,14 @@ def legacy_positions(balance: Mapping[str, Any], *, account_id: str) -> list[Pos
     ]
 
 
-def legacy_trade_update(order: Mapping[str, Any]) -> TradeUpdate:
+def legacy_trade_update(
+    order: Mapping[str, Any], *, execution_target_id: str = "okx-spot-demo-paper-1"
+) -> TradeUpdate:
     status = order_status(order)
     info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
     symbol = str(order.get("symbol") or info.get("instId") or "").replace("-", "/")
     extensions = {
-        "executionTargetId": "okx-spot-demo-paper-1",
+        "executionTargetId": execution_target_id,
         "assetClass": "CRYPTO_SPOT",
     }
     if "/" in symbol:
@@ -349,7 +351,7 @@ def legacy_trade_update(order: Mapping[str, Any]) -> TradeUpdate:
         filled=float(filled_amount),
         remaining=float(max(Decimal(0), amount - filled_amount)),
         avg_fill_price=float(decimal(order.get("average"))) if order.get("average") else None,
-        event_time=datetime.fromisoformat(timestamp(order.get("timestamp"))),
+        event_time=datetime.fromisoformat(timestamp(info.get("uTime") or order.get("timestamp"))),
         client_order_id=str(order.get("clientOrderId") or "").strip() or None,
         adapter_metadata={
             "schemaVersion": 1,
@@ -360,7 +362,9 @@ def legacy_trade_update(order: Mapping[str, Any]) -> TradeUpdate:
     )
 
 
-def legacy_fill_update(trade: Mapping[str, Any]) -> TradeUpdate:
+def legacy_fill_update(
+    trade: Mapping[str, Any], *, execution_target_id: str = "okx-spot-demo-paper-1"
+) -> TradeUpdate:
     info = trade.get("info") if isinstance(trade.get("info"), Mapping) else {}
     fee = trade.get("fee") if isinstance(trade.get("fee"), Mapping) else {}
     execution_id = str(trade.get("id") or info.get("tradeId") or "").strip() or None
@@ -374,7 +378,7 @@ def legacy_fill_update(trade: Mapping[str, Any]) -> TradeUpdate:
     # OKX Spot charges buys in the acquired base asset and sells in the quote
     # asset.  Orders reports a single commission number, so normalise the base
     # fee to the quote currency at the authoritative fill price.  Retain the
-    # native amount in metadata for audit/reconciliation.
+    # native amount in metadata for audit and replay.
     if native_fee_currency == base_currency and fill_price > 0:
         commission = native_fee * fill_price
         commission_currency = quote_currency
@@ -413,7 +417,7 @@ def legacy_fill_update(trade: Mapping[str, Any]) -> TradeUpdate:
             },
             "diagnostics": {},
             "extensions": {
-                "executionTargetId": "okx-spot-demo-paper-1",
+                "executionTargetId": execution_target_id,
                 "assetClass": "CRYPTO_SPOT",
                 "instrumentId": instrument_id(symbol),
                 "accounting": {

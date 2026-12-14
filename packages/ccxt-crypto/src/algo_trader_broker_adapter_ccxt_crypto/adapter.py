@@ -50,7 +50,7 @@ from .mapping import (
     timestamp,
 )
 from .quantizer import MarketRules, canonical, native_client_order_id
-from .reconciliation import Reconciler, clock_skew_ms
+from .private_state import SpotPrivateState
 from .settings import CCXTCryptoSettings
 
 _SYMBOL_BY_INSTRUMENT = {
@@ -151,7 +151,9 @@ class CCXTCryptoAdapter:
                 },
                 backend=perpetual_backend,
             )
-        self._reconciler = Reconciler(self._client, self._settings)
+        self._private_state = SpotPrivateState(self._settings.allowed_symbols)
+        self._private_ready = asyncio.Event()
+        self._private_failure: Exception | None = None
         self._connected = False
         self._state = "installed"
         self._connected_since: datetime | None = None
@@ -159,22 +161,16 @@ class CCXTCryptoAdapter:
         self._generation = 0
         self._rules: dict[str, MarketRules] = {}
         self._order_symbols: dict[str, str] = {}
-        self._balance: Mapping[str, Any] = {}
         self._prices_in_usdt: dict[str, Decimal] = {"USDT": Decimal(1)}
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
         self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
         self._account_update_handler: (
             Callable[[list[AccountSummaryItem]], Awaitable[None]] | None
         ) = None
-        self._reconciliation_handler: (
-            Callable[[Mapping[str, Any], int], Awaitable[None] | None] | None
-        ) = None
         self._connection_listeners: list[
             Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
         ] = []
         self._resub_tasks: list[Callable[[], Awaitable[None]]] = []
-        self._private_backfill_lock = asyncio.Lock()
-        self._private_backfill_generation: int | None = None
         self._stream_tasks: list[asyncio.Task[None]] = []
         self._recovery_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -329,11 +325,9 @@ class CCXTCryptoAdapter:
                     strict=True,
                 )
             }
-            snapshot = await self._capture_reconciliation(generation=self._generation + 1)
-            self._balance = await self._client.fetch_balance()
             await self._refresh_valuation_prices()
-            if snapshot.get("orderUpdates") is None:
-                raise BrokerConnectionError("OKX initial reconciliation did not complete")
+            self._generation += 1
+            await self._start_spot_subscriptions()
             if self._perpetual is not None:
                 try:
                     await self._perpetual.start()
@@ -348,12 +342,11 @@ class CCXTCryptoAdapter:
                             "broker.error_type": type(exc).__name__,
                         },
                     )
-            self._start_private_streams()
-            next_state = "trading_ready"
-            self._generation += 1
+            if self._private_failure is not None or not self._private_state.balance_ready:
+                raise BrokerConnectionError("OKX Spot private data became unavailable during startup")
             self._connected = True
             self._connected_since = datetime.now(UTC)
-            self._set_state(next_state, reason="connect")
+            self._set_state("trading_ready", reason="connect")
             await self._notify_connection(
                 "connected",
                 {
@@ -371,7 +364,8 @@ class CCXTCryptoAdapter:
             remote_time, started_at_ms, completed_at_ms = await sampler()
             midpoint_ms = (int(started_at_ms) + int(completed_at_ms)) // 2
             return abs(midpoint_ms - int(remote_time))
-        return clock_skew_ms(await self._client.fetch_time())
+        remote_time = await self._client.fetch_time()
+        return abs(int(datetime.now(UTC).timestamp() * 1000) - int(remote_time))
 
     async def close(self) -> None:
         async with self._lifecycle_lock:
@@ -381,12 +375,8 @@ class CCXTCryptoAdapter:
                 recovery.cancel()
                 with suppress(asyncio.CancelledError):
                     await recovery
-            tasks, self._stream_tasks = self._stream_tasks, []
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with suppress(asyncio.CancelledError):
-                    await task
+            await self._stop_private_streams()
+            self._reset_private_state()
             await self._client.close()
             if self._perpetual is not None:
                 await self._perpetual.close()
@@ -404,12 +394,9 @@ class CCXTCryptoAdapter:
             recovery.cancel()
             with suppress(asyncio.CancelledError):
                 await recovery
-        tasks, self._stream_tasks = self._stream_tasks, []
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError):
-                await task
+        await self._stop_private_streams()
+        await self._client.close_private_stream()
+        self._reset_private_state()
         if self._perpetual is not None:
             await self._perpetual.disconnect(reason)
         self._connected = False
@@ -425,7 +412,6 @@ class CCXTCryptoAdapter:
     async def reconnect(self, *, reason: str | None = None) -> None:
         await self.disconnect(reason=reason)
         await self.connect()
-        await self._capture_reconciliation()
         for factory in tuple(self._resub_tasks):
             await factory()
 
@@ -447,12 +433,6 @@ class CCXTCryptoAdapter:
         evidence = (
             self._client.sandbox_evidence() if hasattr(self._client, "sandbox_evidence") else {}
         )
-        try:
-            spot_reconciliation_ready = bool(
-                self._reconciler.cached_snapshot().get("executionTargetId")
-            )
-        except BrokerConnectionError:
-            spot_reconciliation_ready = False
         perpetual = (
             self._perpetual.connection_diagnostics() if self._perpetual is not None else None
         )
@@ -470,7 +450,8 @@ class CCXTCryptoAdapter:
                     "executionTargetId": self._settings.execution_target_id,
                     "marketDataTargetId": self._settings.market_data_target_id,
                     "state": self._state,
-                    "reconciliationReady": spot_reconciliation_ready,
+                    "balanceSnapshotReady": self._private_state.balance_ready,
+                    "ordersCoverage": "POST_SUBSCRIPTION_ONLY",
                 },
                 **(
                     {
@@ -565,7 +546,6 @@ class CCXTCryptoAdapter:
         ]
 
     async def place_order_v2(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        await self.ensure_connected()
         target = str(_field(payload, "executionTargetId", "execution_target_id") or "")
         if target == self._settings.perpetual_execution_target_id:
             if self._perpetual is None:
@@ -573,7 +553,9 @@ class CCXTCryptoAdapter:
                     "Perpetual execution context is disabled", code="execution_target_disabled"
                 )
             return await self._perpetual.place_order_v2(payload)
-        if self._state != "trading_ready":
+        await self.ensure_connected()
+        generation = self._generation
+        if self._state != "trading_ready" or not self._private_state.balance_ready:
             raise order_error(
                 "OKX Demo is not trading ready",
                 code="trading_not_ready",
@@ -634,6 +616,8 @@ class CCXTCryptoAdapter:
         if order_type == "MARKET":
             params["tgtCcy"] = "base_ccy"
         command_id = str(_field(payload, "commandId", "command_id") or "")
+        if generation != self._generation or self._state != "trading_ready" or not self._private_state.balance_ready:
+            raise order_error("OKX Spot private data changed before dispatch", code="trading_not_ready")
         try:
             order = await self._client.create_order(
                 symbol,
@@ -653,6 +637,10 @@ class CCXTCryptoAdapter:
                 code="provider_order_error",
                 details={"error_type": type(exc).__name__},
             ) from exc
+        reported_symbol = order.get("symbol")
+        if reported_symbol not in {None, symbol}:
+            raise self._unknown_order_outcome(operation="place_order_identity", client_order_id=full_client_id)
+        order = {**order, "symbol": symbol}
         result = order_update(
             order,
             execution_target_id=self._settings.execution_target_id,
@@ -665,12 +653,12 @@ class CCXTCryptoAdapter:
                 operation="place_order_acknowledgement",
                 client_order_id=full_client_id,
             )
-        self._order_symbols[broker_id] = symbol
-        self._reconciler.record_order(order)
+        if generation == self._generation:
+            self._order_symbols[broker_id] = symbol
+            self._private_state.accept_order(order)
         return result
 
     async def cancel_order_v2(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        await self.ensure_connected()
         target = str(_field(payload, "executionTargetId", "execution_target_id") or "")
         if target == self._settings.perpetual_execution_target_id:
             if self._perpetual is None:
@@ -678,6 +666,7 @@ class CCXTCryptoAdapter:
                     "Perpetual execution context is disabled", code="execution_target_disabled"
                 )
             return await self._perpetual.cancel_order_v2(payload)
+        await self.ensure_connected()
         if target != self._settings.execution_target_id:
             raise order_error("execution target mismatch", code="execution_target_mismatch")
         instrument = str(_field(payload, "instrumentId", "instrument_id") or "")
@@ -690,6 +679,7 @@ class CCXTCryptoAdapter:
         command_id = str(_field(payload, "commandId", "command_id") or "").strip()
         if not command_id:
             raise order_error("commandId is required", code="command_id_required")
+        generation = self._generation
         try:
             order = await self._client.cancel_order(order_id, symbol)
         except Exception as exc:
@@ -707,7 +697,8 @@ class CCXTCryptoAdapter:
         if update["identity"]["brokerOrderId"] != order_id or update["instrumentId"] != instrument:
             raise self._unknown_order_outcome(operation="cancel_order_identity", client_order_id=order_id)
         self._order_symbols[order_id] = symbol
-        self._reconciler.record_order(order)
+        if generation == self._generation:
+            self._private_state.accept_order(order)
         return update
 
     @staticmethod
@@ -723,24 +714,6 @@ class CCXTCryptoAdapter:
             or "50004" in message
             or any(f"{status}" in message for status in range(500, 600))
         )
-
-    async def reconcile_v2(self, execution_target_id: str | None = None) -> dict[str, Any]:
-        if execution_target_id == self._settings.perpetual_execution_target_id:
-            if self._perpetual is None:
-                raise BrokerConnectionError("Perpetual execution context is disabled")
-            # Spot and perpetual share one adapter process, but their readiness
-            # domains are independent. A recoverable Spot private-stream outage
-            # must not turn a fresh Perpetual reconciliation snapshot into 503.
-            return await self._perpetual.native_snapshot()
-        await self.ensure_connected()
-        if execution_target_id is None and self._perpetual is not None:
-            raise BrokerConnectionError(
-                "executionTargetId is required for multi-target reconciliation"
-            )
-        if execution_target_id not in {None, self._settings.execution_target_id}:
-            raise BrokerConnectionError("Unknown execution target")
-        # Private stream reports update the cache seeded at connection.
-        return self._reconciler.cached_snapshot()
 
     async def market_data_objects_v1(
         self, market_data_target_id: str | None = None
@@ -771,45 +744,12 @@ class CCXTCryptoAdapter:
             )
         return await self._perpetual.funding_ledger_v1()
 
-    def set_reconciliation_handler(
-        self,
-        handler: Callable[[Mapping[str, Any], int], Awaitable[None] | None] | None,
-    ) -> None:
-        self._reconciliation_handler = handler
-        if self._perpetual is not None:
-            self._perpetual.set_reconciliation_handler(handler)
-
     def set_market_data_update_handler(
         self,
         handler: Callable[[list[dict[str, Any]]], Awaitable[None]] | None,
     ) -> None:
         if self._perpetual is not None:
             self._perpetual.set_market_data_update_handler(handler)
-
-    async def _capture_reconciliation(self, *, generation: int | None = None) -> dict[str, Any]:
-        snapshot = await self._reconciler.snapshot()
-        handler = self._reconciliation_handler
-        if handler is not None:
-            result = handler(
-                snapshot,
-                self._generation if generation is None else int(generation),
-            )
-            if inspect.isawaitable(result):
-                await result
-        LOGGER.warning(
-            "OKX Demo reconciliation completed",
-            extra={
-                "event": "broker.crypto.reconciliation_completed",
-                "broker.adapter_id": self.adapter_id,
-                "broker.execution_target_id": self._settings.execution_target_id,
-                "broker.generation": (self._generation if generation is None else int(generation)),
-                "broker.order_update_count": len(snapshot.get("orderUpdates") or []),
-                "broker.fill_count": len(snapshot.get("fills") or []),
-                "broker.position_count": len(snapshot.get("positions") or []),
-                "broker.balance_count": len(snapshot.get("balances") or []),
-            },
-        )
-        return snapshot
 
     def _set_state(self, state: str, *, reason: str) -> None:
         previous = self._state
@@ -926,165 +866,137 @@ class CCXTCryptoAdapter:
             "marketDataTargetId": self._settings.market_data_target_id,
         }
 
-    def _start_private_streams(self) -> None:
-        if self._stream_tasks:
-            return
-        self._stream_tasks = [
-            asyncio.create_task(self._watch_orders(), name="ccxt-crypto.okx-demo.orders"),
-            asyncio.create_task(self._watch_my_trades(), name="ccxt-crypto.okx-demo.trades"),
-            asyncio.create_task(self._watch_balance(), name="ccxt-crypto.okx-demo.balance"),
-        ]
+    def _reset_private_state(self) -> None:
+        self._private_state = SpotPrivateState(self._settings.allowed_symbols)
+        self._private_ready.clear()
+        self._private_failure = None
+        self._private_streams_ready.clear()
 
-    async def _watch_orders(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
+    async def _start_spot_subscriptions(self) -> None:
+        self._reset_private_state()
+        generation = self._generation
+        self._stream_tasks = [
+            asyncio.create_task(self._watch_orders(generation), name="ccxt-crypto.okx-demo.orders"),
+            asyncio.create_task(self._watch_my_trades(generation), name="ccxt-crypto.okx-demo.trades"),
+            asyncio.create_task(self._watch_balance(generation), name="ccxt-crypto.okx-demo.balance"),
+        ]
+        try:
+            async with asyncio.timeout(self._settings.request_timeout_ms / 1000):
+                await self._private_ready.wait()
+                if self._private_failure is not None:
+                    raise self._private_failure
+                await self._client.wait_spot_order_subscription()
+                if self._private_failure is not None:
+                    raise self._private_failure
+        except (asyncio.CancelledError, Exception) as exc:
+            await self._stop_private_streams()
+            await self._client.close_private_stream()
+            self._reset_private_state()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise BrokerConnectionError("OKX Spot private subscriptions did not become ready") from exc
+
+    async def _stop_private_streams(self) -> None:
+        tasks, self._stream_tasks = self._stream_tasks, []
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _watch_orders(self, generation: int) -> None:
+        try:
+            while generation == self._generation:
                 orders = await self._client.watch_orders()
-                retry_delay = 1.0
+                if generation != self._generation:
+                    return
                 self._mark_private_stream_ready("orders")
                 for order in orders:
-                    self._reconciler.record_order(order)
-                    if self._trade_update_handler is not None:
-                        await self._trade_update_handler(legacy_trade_update(order))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
-                await self._stream_failed("orders", exc)
-                return
+                    if generation != self._generation:
+                        return
+                    if self._private_state.accept_order(order) and self._trade_update_handler is not None:
+                        await self._trade_update_handler(legacy_trade_update(
+                            order, execution_target_id=self._settings.execution_target_id))
+        except Exception as exc:
+            await self._stream_failed("orders", exc, generation)
 
-    async def _watch_balance(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
-                self._balance = await self._client.watch_balance()
-                retry_delay = 1.0
-                await self._reconciler.record_balance(self._balance)
+    async def _watch_balance(self, generation: int) -> None:
+        try:
+            while generation == self._generation:
+                balance = await self._client.watch_balance()
+                if generation != self._generation:
+                    return
+                self._private_state.accept_balance(balance)
+                if not self._private_state.balance_ready:
+                    continue
                 self._mark_private_stream_ready("balance")
+                self._private_ready.set()
                 if self._account_update_handler is not None:
-                    await self._account_update_handler(
-                        await self._account_summary_items(account_id="okx-demo")
-                    )
+                    await self._account_update_handler(await self._account_summary_items(account_id="okx-demo"))
+                if generation != self._generation:
+                    return
                 if self._position_update_handler is not None:
-                    await self._position_update_handler(
-                        legacy_positions(self._balance, account_id="okx-demo")
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
-                await self._stream_failed("balance", exc)
-                return
+                    await self._position_update_handler(legacy_positions(self._private_state.balance(), account_id="okx-demo"))
+        except Exception as exc:
+            await self._stream_failed("balance", exc, generation)
 
-    async def _watch_my_trades(self) -> None:
-        retry_delay = 1.0
-        while True:
-            try:
+    async def _watch_my_trades(self, generation: int) -> None:
+        try:
+            while generation == self._generation:
                 trades = await self._client.watch_my_trades()
-                retry_delay = 1.0
+                if generation != self._generation:
+                    return
                 self._mark_private_stream_ready("trades")
                 for trade in trades:
-                    self._reconciler.record_trade(trade)
-                    if self._trade_update_handler is not None:
-                        await self._trade_update_handler(legacy_fill_update(trade))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - supervisor must fail closed
-                if self._private_websocket_was_reset(exc) and await self._backfill_private_reset(exc):
-                    await asyncio.sleep(retry_delay)
-                    retry_delay = min(retry_delay * 2, 30.0)
-                    continue
-                await self._stream_failed("trades", exc)
-                return
+                    if generation != self._generation:
+                        return
+                    if self._private_state.accept_execution(trade) and self._trade_update_handler is not None:
+                        await self._trade_update_handler(legacy_fill_update(
+                            trade, execution_target_id=self._settings.execution_target_id))
+        except Exception as exc:
+            await self._stream_failed("trades", exc, generation)
 
-    async def _backfill_private_reset(self, exc: Exception) -> bool:
-        generation = getattr(exc, "details", {}).get("nextWebsocketGeneration")
-        if not self._connected:
-            return True
-        async with self._private_backfill_lock:
-            if generation is not None and generation == self._private_backfill_generation:
-                return True
-            try:
-                await self._capture_reconciliation()
-            except Exception:
-                return False
-            self._private_backfill_generation = generation
-        return True
-
-    @staticmethod
-    def _private_websocket_was_reset(exc: Exception) -> bool:
-        details = getattr(exc, "details", None)
-        return bool(isinstance(details, Mapping) and details.get("websocketBoundary") == "private"
-                    and details.get("nextWebsocketGeneration") is not None)
-
-    async def _stream_failed(self, stream: str, exc: Exception) -> None:
+    async def _stream_failed(self, stream: str, exc: Exception, generation: int) -> None:
+        if generation != self._generation:
+            return
+        self._generation += 1
+        self._reset_private_state()
+        self._private_failure = exc
+        self._private_ready.set()
         self._set_state("blocked", reason=f"private_{stream}_stream_failed")
-        await self._notify_connection(
-            "disconnected",
-            {
-                "reason": f"private_{stream}_stream_failed",
-                "error_type": type(exc).__name__,
-                "reconciliation_required": True,
-                **self._spot_target_identity(),
-            },
-        )
-        if (
-            not self._closing
-            and not self._metadata_approval_required
-            and (self._recovery_task is None or self._recovery_task.done())
+        if not self._connected:
+            return
+        await self._notify_connection("disconnected", {
+            "reason": f"private_{stream}_stream_failed",
+            "error_type": type(exc).__name__,
+            "callback_required": True,
+            **self._spot_target_identity(),
+        })
+        if not self._closing and not self._metadata_approval_required and (
+            self._recovery_task is None or self._recovery_task.done()
         ):
             self._recovery_task = asyncio.create_task(
-                self._recover_private_streams(),
-                name="ccxt-crypto.okx-demo.recovery",
+                self._recover_private_streams(), name="ccxt-crypto.okx-demo.recovery"
             )
 
     async def _recover_private_streams(self) -> None:
-        """Single-flight bounded reconnect; reconciliation precedes readiness."""
-
-        attempt = 0
+        delay = 1.0
         while self._connected and not self._closing and not self._metadata_approval_required:
-            attempt += 1
-            delay = min(30.0, float(2 ** (attempt - 1)))
             await asyncio.sleep(delay + random.uniform(0.0, delay * 0.25))
             try:
+                await self._stop_private_streams()
+                await self._client.close_private_stream()
                 await self._load_and_validate_markets()
-                await self._capture_reconciliation(generation=self._generation + 1)
-                previous = asyncio.current_task()
-                stale, self._stream_tasks = self._stream_tasks, []
-                for task in stale:
-                    if task is not previous and not task.done():
-                        task.cancel()
-                for task in stale:
-                    if task is not previous:
-                        with suppress(asyncio.CancelledError):
-                            await task
-                self._generation += 1
-                self._start_private_streams()
-                self._set_state(
-                    "trading_ready",
-                    reason="private_stream_recovered",
-                )
-                await self._notify_connection(
-                    "connected",
-                    {
-                        "adapter_id": self.adapter_id,
-                        "state": self._state,
-                        "generation": self._generation,
-                        "reconciled": True,
-                        **self._spot_target_identity(),
-                    },
-                )
+                await self._start_spot_subscriptions()
+                self._set_state("trading_ready", reason="private_stream_recovered")
+                await self._notify_connection("connected", {
+                    "adapter_id": self.adapter_id,
+                    "state": self._state,
+                    "generation": self._generation,
+                    **self._spot_target_identity(),
+                })
                 return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - bounded provider recovery loop
-                self._reconnect_reason = f"reconciliation_failed:{type(exc).__name__}"
+            except Exception as exc:
+                self._reconnect_reason = f"private_subscription_failed:{type(exc).__name__}"
+                delay = min(30.0, delay * 2)
 
     async def _account_summary_items(self, *, account_id: str) -> list[AccountSummaryItem]:
         if any(
@@ -1093,7 +1005,7 @@ class CCXTCryptoAdapter:
         ):
             await self._refresh_valuation_prices()
         return account_summary(
-            self._balance,
+            self._private_state.balance(),
             account_id=account_id,
             prices_in_usdt=self._prices_in_usdt,
         )
@@ -1134,7 +1046,7 @@ class CCXTCryptoAdapter:
 
     async def get_positions(self) -> list[PositionItem]:
         await self.ensure_connected()
-        spot = legacy_positions(self._balance, account_id="okx-demo")
+        spot = legacy_positions(self._private_state.balance(), account_id="okx-demo")
         if self._perpetual is None:
             return spot
         return [*spot, *await self._perpetual.get_positions()]
@@ -1161,16 +1073,16 @@ class CCXTCryptoAdapter:
 
     async def request_open_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()
-        open_orders, _, _ = self._reconciler.legacy_snapshot()
-        spot = [legacy_trade_update(item) for item in open_orders]
+        spot = [legacy_trade_update(item, execution_target_id=self._settings.execution_target_id)
+                for item in self._private_state.order_rows(working=True)]
         if self._perpetual is None:
             return spot
         return [*spot, *await self._perpetual.request_open_orders()]
 
     async def request_executions(self, since: datetime | str | None = None) -> list[TradeUpdate]:
         await self.ensure_connected()
-        _, _, trades = self._reconciler.legacy_snapshot()
-        updates = [legacy_fill_update(item) for item in trades]
+        updates = [legacy_fill_update(item, execution_target_id=self._settings.execution_target_id)
+                   for item in self._private_state.executions.values()]
         if self._perpetual is not None:
             updates.extend(await self._perpetual.request_executions())
         if since is None:
@@ -1186,8 +1098,8 @@ class CCXTCryptoAdapter:
 
     async def request_completed_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()
-        _, completed_orders, _ = self._reconciler.legacy_snapshot()
-        spot = [legacy_trade_update(item) for item in completed_orders]
+        spot = [legacy_trade_update(item, execution_target_id=self._settings.execution_target_id)
+                for item in self._private_state.order_rows(working=False)]
         if self._perpetual is None:
             return spot
         return [*spot, *await self._perpetual.request_completed_orders()]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
@@ -51,6 +52,10 @@ BALANCE = {
     "free": {"BTC": "0", "ETH": "0", "USDT": "1000"},
     "used": {"BTC": "0", "ETH": "0", "USDT": "0"},
     "info": {
+        "arg": {"channel": "account", "uid": "spot-demo"},
+        "eventType": "snapshot",
+        "curPage": 1,
+        "lastPage": True,
         "data": [
             {
                 "details": [
@@ -86,6 +91,9 @@ class FakeClient:
         self.reconciled_order: dict[str, Any] | None = None
         self.closed = False
         self._block = asyncio.Event()
+        self._initial_balance_sent = False
+        self.order_updates = asyncio.Queue()
+        self.execution_updates = asyncio.Queue()
 
     async def load_markets(self, symbols=None):
         self.calls.append(("load_markets", symbols))
@@ -99,8 +107,7 @@ class FakeClient:
         return now_ms, now_ms, now_ms
 
     async def fetch_balance(self):
-        self.calls.append(("fetch_balance", None))
-        return BALANCE
+        raise AssertionError("Spot balance must come from the private account channel")
 
     async def fetch_ticker(self, symbol):
         self.calls.append(("fetch_ticker", symbol))
@@ -164,28 +171,35 @@ class FakeClient:
         return {**ORDER, "id": order_id, "symbol": symbol, "status": "canceled", "info": {**ORDER["info"], "ordId": order_id, "state": "canceled"}}
 
     async def fetch_open_orders(self, symbol):
-        return [ORDER] if symbol == "BTC/USDT" else []
+        raise AssertionError("Spot working orders must come from the private order channel")
 
     async def fetch_closed_orders(self, symbol):
-        return []
+        raise AssertionError("Spot completed orders must come from the private order channel")
 
     async def fetch_my_trades(self, symbol):
-        return []
+        raise AssertionError("Spot executions must come from the private order channel")
 
     async def fetch_ohlcv(self, symbol, timeframe, since=None, limit=None):
         return [[1786262400000, "1", "2", "0.5", "1.5", "10"]]
 
     async def watch_orders(self):
-        await self._block.wait()
-        return []
+        return await self.order_updates.get()
 
     async def watch_balance(self):
+        if not self._initial_balance_sent:
+            self._initial_balance_sent = True
+            return deepcopy(BALANCE)
         await self._block.wait()
-        return BALANCE
+        raise AssertionError("unexpected wakeup")
 
     async def watch_my_trades(self):
-        await self._block.wait()
-        return []
+        return await self.execution_updates.get()
+
+    async def wait_spot_order_subscription(self):
+        return None
+
+    async def close_private_stream(self):
+        self._initial_balance_sent = False
 
     async def close(self):
         self.closed = True

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse
@@ -17,6 +18,7 @@ _REST_HOSTS = {"www.okx.com", "openapi.okx.com"}
 _DEMO_WS_HOST = "wspap.okx.com"
 _PRODUCTION_WS_HOST = "ws.okx.com"
 LOGGER = logging.getLogger(__name__)
+_MAX_ACCOUNT_FRAMES = 512
 
 
 def _exchange_config(settings: CCXTCryptoSettings) -> dict[str, Any]:
@@ -70,6 +72,11 @@ class OKXDemoClient:
     ) -> None:
         self.settings = settings
         self._semaphore = asyncio.Semaphore(settings.rest_max_concurrency)
+        self._spot_orders_subscribed = asyncio.Event()
+        self._account_frames = deque()
+        self._account_frame_overflow = False
+        self._captures_private_frames = exchange is None
+        self._private_exchange_factory = None
         if exchange is None:
             try:
                 import ccxt.async_support as ccxtasync
@@ -79,7 +86,32 @@ class OKXDemoClient:
             exchange = ccxtasync.okx(_exchange_config(settings))
             ws_exchange = ccxtpro.okx(_exchange_config(settings))
             bar_ws_exchange = ccxtpro.okx(_exchange_config(settings))
-            private_ws_exchange = ccxtpro.okx(_exchange_config(settings))
+            owner = self
+
+            class SpotPrivateExchange(ccxtpro.okx):
+                def handle_subscription_status(self, client, message):
+                    # The order channel has no initial snapshot. The subscription
+                    # receipt proves delivery is enabled for the Spot scope.
+                    arg = message.get("arg") or {}
+                    if (owner.private_ws_exchange is self and arg.get("channel") == "orders"
+                            and arg.get("instType") == "SPOT"):
+                        owner._spot_orders_subscribed.set()
+                    return super().handle_subscription_status(client, message)
+
+                def handle_balance(self, client, message):
+                    # Preserve every native page before CCXT merges the last
+                    # frame into its accumulated balance projection.
+                    if owner.private_ws_exchange is self:
+                        if len(owner._account_frames) >= _MAX_ACCOUNT_FRAMES:
+                            owner._account_frame_overflow = True
+                        else:
+                            owner._account_frames.append(message)
+                    return super().handle_balance(client, message)
+
+            self._private_exchange_factory = lambda: SpotPrivateExchange({
+                **_exchange_config(settings), "newUpdates": True,
+            })
+            private_ws_exchange = self._private_exchange_factory()
         elif ws_exchange is None:
             # Preserve the narrow fake-injection contract used by unit tests and
             # downstream adapters. Production always constructs isolated clients.
@@ -313,9 +345,6 @@ class OKXDemoClient:
                 await asyncio.sleep((0.25 if rate_limited else 1.0) * (2**attempt))
         raise AssertionError("unreachable")
 
-    async def fetch_balance(self) -> Mapping[str, Any]:
-        return await self._read("fetch_balance", {"type": "spot"})
-
     async def fetch_ticker(self, symbol: str) -> Mapping[str, Any]:
         return await self._read("fetch_ticker", symbol)
 
@@ -343,15 +372,6 @@ class OKXDemoClient:
     async def cancel_order(self, order_id: str, symbol: str) -> Mapping[str, Any]:
         return await self._call("cancel_order", order_id, symbol, {"tdMode": "cash"})
 
-    async def fetch_open_orders(self, symbol: str) -> list[Mapping[str, Any]]:
-        return list(await self._read("fetch_open_orders", symbol))
-
-    async def fetch_closed_orders(self, symbol: str) -> list[Mapping[str, Any]]:
-        return list(await self._read("fetch_closed_orders", symbol, None, 100))
-
-    async def fetch_my_trades(self, symbol: str) -> list[Mapping[str, Any]]:
-        return list(await self._read("fetch_my_trades", symbol, None, 100))
-
     async def watch_ticker(self, symbol: str) -> Mapping[str, Any]:
         return await self._watch("watch_ticker", symbol)
 
@@ -362,13 +382,37 @@ class OKXDemoClient:
         return list(await self._watch("watch_ohlcv", symbol, timeframe))
 
     async def watch_orders(self) -> list[Mapping[str, Any]]:
-        return list(await self._watch("watch_orders"))
+        return list(await self._watch("watch_orders", None, None, None, {"type": "spot"}))
 
     async def watch_my_trades(self) -> list[Mapping[str, Any]]:
-        return list(await self._watch("watch_my_trades"))
+        return list(await self._watch("watch_my_trades", None, None, None, {"type": "spot"}))
 
     async def watch_balance(self) -> Mapping[str, Any]:
-        return await self._watch("watch_balance", {"type": "spot"})
+        if not self._captures_private_frames:
+            return await self._watch("watch_balance")
+        if not self._account_frames:
+            await self._watch("watch_balance")
+        if self._account_frame_overflow or not self._account_frames:
+            raise BrokerConnectionError("OKX account frame delivery is incomplete")
+        return {"info": self._account_frames.popleft()}
+
+    async def wait_spot_order_subscription(self) -> None:
+        await self._spot_orders_subscribed.wait()
+
+    async def close_private_stream(self) -> None:
+        self._clear_spot_private_frames()
+        if self._private_exchange_factory is not None:
+            retired = self.private_ws_exchange
+            self.private_ws_exchange = self._private_exchange_factory()
+            self.private_ws_exchange.set_sandbox_mode(True)
+            self._websocket_generations["private"] += 1
+            self._verify_sandbox()
+            await retired.close()
+
+    def _clear_spot_private_frames(self) -> None:
+        self._spot_orders_subscribed.clear()
+        self._account_frames.clear()
+        self._account_frame_overflow = False
 
     async def _watch(self, method: str, *args: Any) -> Any:
         boundary = self._websocket_boundary(method)
@@ -432,6 +476,8 @@ class OKXDemoClient:
             # "Future exception was never retrieved". The next watch call is
             # the supported reconnect path.
             self._websocket_generations[boundary] += 1
+            if boundary == "private":
+                self._clear_spot_private_frames()
             LOGGER.warning(
                 "OKX Demo websocket subscription will retry after transient failure",
                 extra={

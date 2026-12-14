@@ -88,13 +88,6 @@ async def test_unified_adapter_exposes_and_routes_both_target_isolated_domains()
     assert result == {"status": "SUBMITTED"}
     adapter._perpetual.place_order_v2.assert_awaited_once()
 
-    adapter._perpetual.cached_reconciliation_v2 = Mock(
-        return_value={"executionTargetId": "okx-perpetual-demo-paper-1"}
-    )
-    reconciliation = await adapter.reconcile_v2("okx-perpetual-demo-paper-1")
-    assert reconciliation["executionTargetId"] == "okx-perpetual-demo-paper-1"
-    adapter._perpetual.cached_reconciliation_v2.assert_called_once_with()
-
     connection_events = []
     adapter.add_connection_listener(
         lambda state, payload: connection_events.append((state, dict(payload)))
@@ -114,47 +107,27 @@ async def test_unified_adapter_exposes_and_routes_both_target_isolated_domains()
 
 
 @pytest.mark.asyncio
-async def test_spot_outage_does_not_block_perpetual_cached_reconciliation() -> None:
-    adapter = CCXTCryptoAdapter(
-        settings(perpetual_enabled=True),
-        backend=FakeClient(),
-        perpetual_backend=object(),
-    )
-    assert adapter._perpetual is not None
-    adapter._connected = False
-    adapter._perpetual.cached_reconciliation_v2 = Mock(
-        return_value={"executionTargetId": "okx-perpetual-demo-paper-1"}
-    )
-
-    result = await adapter.reconcile_v2("okx-perpetual-demo-paper-1")
-
-    assert result["executionTargetId"] == "okx-perpetual-demo-paper-1"
-    adapter._perpetual.cached_reconciliation_v2.assert_called_once_with()
+async def test_spot_outage_does_not_block_perpetual_risk_view() -> None:
+    adapter = CCXTCryptoAdapter(settings(perpetual_enabled=True),
+        backend=FakeClient(), perpetual_backend=object())
+    adapter._perpetual.position_risk_v1 = AsyncMock(return_value=[])
+    assert await adapter.position_risk_v1("okx-perpetual-demo-paper-1") == []
+    adapter._perpetual.position_risk_v1.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_spot_stream_reconnect_uses_bounded_backoff(monkeypatch) -> None:
     adapter = CCXTCryptoAdapter(settings(), backend=FakeClient())
-    reset = BrokerConnectionError(
-        "temporary websocket failure",
-        details={
-            "websocketBoundary": "private",
-            "nextWebsocketGeneration": 1,
-        },
-    )
-    adapter._client.watch_orders = AsyncMock(
-        side_effect=[reset, reset, asyncio.CancelledError()]
-    )
+    adapter._connected = True
+    adapter._load_and_validate_markets = AsyncMock(side_effect=[
+        BrokerConnectionError("metadata unavailable"), BrokerConnectionError("metadata unavailable"),
+        asyncio.CancelledError()])
     sleep = AsyncMock()
-    monkeypatch.setattr(
-        "algo_trader_broker_adapter_ccxt_crypto.adapter.asyncio.sleep",
-        sleep,
-    )
-
+    monkeypatch.setattr("algo_trader_broker_adapter_ccxt_crypto.adapter.asyncio.sleep", sleep)
+    monkeypatch.setattr("algo_trader_broker_adapter_ccxt_crypto.adapter.random.uniform", lambda *_: 0)
     with pytest.raises(asyncio.CancelledError):
-        await adapter._watch_orders()
-
-    assert [item.args[0] for item in sleep.await_args_list] == [1.0, 2.0]
+        await adapter._recover_private_streams()
+    assert [item.args[0] for item in sleep.await_args_list] == [1.0, 2.0, 4.0]
 
 
 def order_payload(**overrides):
@@ -188,7 +161,7 @@ async def test_deployed_profile_starts_with_market_account_and_order_access() ->
     assert adapter.connection_state_snapshot().state == "trading_ready"
     assert await adapter.market_metadata_v2()
     assert await adapter.request_market_snapshot({"symbol": "BTC/USDT"})
-    assert await adapter.request_open_orders()
+    assert await adapter.request_open_orders() == []
     await adapter.close()
 
 
@@ -293,35 +266,23 @@ async def test_spot_clock_skew_uses_the_successful_request_midpoint() -> None:
 
 
 @pytest.mark.asyncio
-async def test_legacy_order_reads_reuse_atomic_reconciliation_snapshot() -> None:
-    class ReconciledHistoryClient(FakeClient):
-        async def fetch_closed_orders(self, symbol):
-            if symbol != "BTC/USDT":
-                return []
-            return [{**ORDER, "status": "closed", "filled": "0.001"}]
-
-        async def fetch_my_trades(self, symbol):
-            if symbol != "BTC/USDT":
-                return []
-            return [
-                {
-                    "id": "fill-1",
-                    "order": ORDER["id"],
-                    "symbol": symbol,
-                    "side": "buy",
-                    "price": "10000",
-                    "amount": "0.001",
-                    "timestamp": ORDER["timestamp"],
-                    "fee": {"cost": "0.01", "currency": "USDT"},
-                }
-            ]
-
-    backend = ReconciledHistoryClient()
+async def test_order_and_execution_reads_use_only_received_spot_callbacks() -> None:
+    backend = FakeClient()
     adapter = CCXTCryptoAdapter(settings(), backend=backend)
     await adapter.start()
     calls_after_start = list(backend.calls)
 
-    assert await adapter.request_open_orders()
+    assert await adapter.request_open_orders() == []
+    assert await adapter.request_completed_orders() == []
+    terminal = {**ORDER, "status": "closed", "filled": "0.001"}
+    backend.order_updates.put_nowait([terminal, ORDER])
+    backend.execution_updates.put_nowait([{
+        "id": "fill-1", "order": ORDER["id"], "symbol": "BTC/USDT", "side": "buy",
+        "price": "10000", "amount": "0.001", "timestamp": ORDER["timestamp"],
+        "fee": {"cost": "0.01", "currency": "USDT"},
+    }])
+    await asyncio.sleep(0)
+    assert await adapter.request_open_orders() == []
     assert len(await adapter.request_completed_orders()) == 1
     executions = await adapter.request_executions()
     assert len(executions) == 1
@@ -342,26 +303,14 @@ async def test_legacy_order_reads_reuse_atomic_reconciliation_snapshot() -> None
 
 @pytest.mark.asyncio
 async def test_legacy_execution_converts_base_asset_fee_to_quote_currency() -> None:
-    class BaseFeeClient(FakeClient):
-        async def fetch_my_trades(self, symbol):
-            if symbol != "BTC/USDT":
-                return []
-            return [
-                {
-                    "id": "fill-base-fee",
-                    "order": ORDER["id"],
-                    "symbol": symbol,
-                    "side": "buy",
-                    "price": "63607.9",
-                    "amount": "0.0001",
-                    "timestamp": ORDER["timestamp"],
-                    "fee": {"cost": "0.0000001", "currency": "BTC"},
-                }
-            ]
-
-    adapter = CCXTCryptoAdapter(settings(), backend=BaseFeeClient())
+    backend = FakeClient()
+    backend.execution_updates.put_nowait([{
+        "id": "fill-base-fee", "order": ORDER["id"], "symbol": "BTC/USDT", "side": "buy",
+        "price": "63607.9", "amount": "0.0001", "timestamp": ORDER["timestamp"],
+        "fee": {"cost": "0.0000001", "currency": "BTC"},
+    }])
+    adapter = CCXTCryptoAdapter(settings(), backend=backend)
     await adapter.start()
-
     execution = (await adapter.request_executions())[0]
 
     assert execution.commission == pytest.approx(0.00636079)
@@ -500,8 +449,8 @@ async def test_ticker_stream_discards_cached_stale_and_duplicate_rows() -> None:
 @pytest.mark.asyncio
 async def test_account_summary_aggregates_assets_into_stable_valuation_units() -> None:
     class ValuedBalanceClient(FakeClient):
-        async def fetch_balance(self):
-            balance = deepcopy(BALANCE)
+        async def watch_balance(self):
+            balance = await super().watch_balance()
             for item in balance["info"]["data"][0]["details"]:
                 if item["ccy"] == "BTC":
                     item.update({"cashBal": "1", "availBal": "0.5", "eqUsd": "9900"})
@@ -562,8 +511,8 @@ async def test_market_order_uses_base_quantity_cash_and_client_identity() -> Non
     assert result["identity"]["brokerOrderId"] == "10001"
     assert result["clientOrderId"] == "client123"
     before_read = list(backend.calls)
-    snapshot = await adapter.reconcile_v2()
-    assert any(row["identity"]["brokerOrderId"] == "10001" for row in snapshot["orderUpdates"])
+    orders = await adapter.request_open_orders()
+    assert any(row.adapter_order_id == "10001" for row in orders)
     assert backend.calls == before_read
     await adapter.close()
 
@@ -664,78 +613,82 @@ async def test_cancel_waits_for_terminal_callback_without_downloading_order(time
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_has_target_scoped_decimal_payloads() -> None:
+async def test_spot_start_waits_for_the_order_subscription_receipt() -> None:
     backend = FakeClient()
-    adapter = CCXTCryptoAdapter(
-        settings(
-            api_key="key",
-            secret="secret",
-            passphrase="passphrase",
-        ),
-        backend=backend,
-    )
+    subscription = asyncio.Event()
+    backend.wait_spot_order_subscription = subscription.wait
+    adapter = CCXTCryptoAdapter(settings(), backend=backend)
+    start = asyncio.create_task(adapter.start())
+    try:
+        await asyncio.wait_for(adapter._private_ready.wait(), timeout=1)
+        assert not start.done()
+        assert not adapter.connection_state_snapshot().connected
+        subscription.set()
+        await asyncio.wait_for(start, timeout=1)
+        diagnostics = adapter.connection_diagnostics()["contexts"]["CRYPTO_SPOT"]
+        assert diagnostics["balanceSnapshotReady"]
+        assert diagnostics["ordersCoverage"] == "POST_SUBSCRIPTION_ONLY"
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_old_spot_observations_are_discarded_on_reconnect() -> None:
+    backend = FakeClient()
+    backend.order_updates.put_nowait([ORDER])
+    adapter = CCXTCryptoAdapter(settings(), backend=backend)
     await adapter.start()
-    calls_after_start = list(backend.calls)
-    result = await adapter.reconcile_v2()
-    assert result["executionTargetId"] == "okx-spot-demo-paper-1"
-    assert result["orderUpdates"][0]["instrumentId"] == "crypto-spot:BTC-USDT:OKX"
-    assert {item["currency"] for item in result["balances"]} == {"BTC", "ETH", "USDT"}
-    assert all(item["quantityDecimal"] == "0" for item in result["positions"])
-    assert backend.calls == calls_after_start
+    assert await adapter.request_open_orders()
+    await adapter.reconnect(reason="test")
+    assert await adapter.request_open_orders() == []
+    assert await adapter.get_account_summary()
     await adapter.close()
 
 
 @pytest.mark.asyncio
-async def test_reconciliation_handler_receives_snapshot_and_generation(caplog) -> None:
-    caplog.set_level("INFO")
-    backend = FakeClient()
-    adapter = CCXTCryptoAdapter(
-        settings(
-            api_key="key",
-            secret="secret",
-            passphrase="passphrase",
-        ),
-        backend=backend,
-    )
-    evidence = []
+async def test_spot_stream_failure_fences_inflight_submit_until_new_callbacks(monkeypatch) -> None:
+    class InterruptedClient(FakeClient):
+        async def watch_orders(self):
+            updates = await super().watch_orders()
+            if isinstance(updates, Exception):
+                raise updates
+            return updates
 
-    async def handler(snapshot, generation):
-        evidence.append((snapshot["executionTargetId"], generation))
-
-    adapter.set_reconciliation_handler(handler)
+    monkeypatch.setattr("algo_trader_broker_adapter_ccxt_crypto.adapter.random.uniform", lambda *_: 0)
+    backend = InterruptedClient()
+    adapter = CCXTCryptoAdapter(settings(), backend=backend)
+    backend.order_updates.put_nowait([ORDER])
     await adapter.start()
-    await adapter.reconcile_v2()
+    assert await adapter.request_open_orders()
+    ticker_started, return_ticker, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    read_ticker = backend.fetch_ticker
 
-    assert evidence == [
-        ("okx-spot-demo-paper-1", 1),
-    ]
-    assert (
-        sum(
-            getattr(record, "event", None) == "broker.crypto.reconciliation_completed"
-            for record in caplog.records
-        )
-        == 1
-    )
-    await adapter.close()
+    async def delayed_ticker(symbol):
+        ticker_started.set()
+        await return_ticker.wait()
+        return await read_ticker(symbol)
 
+    def observe_connection(state, payload):
+        if state == "disconnected":
+            disconnected.set()
 
-@pytest.mark.asyncio
-async def test_completed_private_websocket_reset_does_not_drop_readiness() -> None:
-    adapter = CCXTCryptoAdapter(settings(), backend=FakeClient())
-    adapter._connected = True
-    adapter._state = "trading_ready"
-    reset = BrokerConnectionError(
-        "private websocket reset",
-        details={
-            "websocketBoundary": "private",
-            "websocketGeneration": 1,
-            "nextWebsocketGeneration": 2,
-            "resetPerformed": True,
-        },
-    )
-
-    assert adapter._private_websocket_was_reset(reset) is True
-    assert adapter._state == "trading_ready"
+    backend.fetch_ticker = delayed_ticker
+    adapter.add_connection_listener(observe_connection)
+    pending = asyncio.create_task(adapter.place_order_v2(order_payload()))
+    try:
+        await asyncio.wait_for(ticker_started.wait(), timeout=1)
+        await backend.order_updates.put(BrokerConnectionError("private stream disconnected"))
+        await asyncio.wait_for(disconnected.wait(), timeout=1)
+        return_ticker.set()
+        with pytest.raises(BrokerOrderError) as rejected:
+            await pending
+        assert rejected.value.code == "trading_not_ready"
+        assert not any(operation == "create_order" for operation, _ in backend.calls)
+        await asyncio.wait_for(asyncio.shield(adapter._recovery_task), timeout=3)
+        assert adapter.connection_state_snapshot().state == "trading_ready"
+        assert await adapter.request_open_orders() == []
+    finally:
+        await adapter.close()
 
 
 @pytest.mark.asyncio
@@ -759,7 +712,7 @@ async def test_private_stream_first_events_are_logged(caplog) -> None:
             return await self._first("orders", [])
 
         async def watch_balance(self):
-            return await self._first("balance", await self.fetch_balance())
+            return await self._first("balance", deepcopy(BALANCE))
 
         async def watch_my_trades(self):
             return await self._first("trades", [])

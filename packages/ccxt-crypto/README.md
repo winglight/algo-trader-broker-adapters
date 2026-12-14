@@ -3,7 +3,7 @@
 One public `ccxt_crypto` adapter serves OKX Demo Spot and USDT-linear
 perpetual trading. The two asset classes share the broker credentials and
 Runner profile, while retaining separate execution targets, market-data
-targets, reconciliation snapshots, caches, and risk policy.
+targets, account observations, and risk policy.
 
 `ccxt_crypto` is an independently installable Broker SDK 1.x package for the
 Phase 4 OKX Demo Trading Spot integration. Version 0.1.0 is deliberately fixed
@@ -15,7 +15,10 @@ to OKX Demo and cannot be configured for Production.
 - Instruments: `BTC/USDT`, `ETH/USDT` Spot.
 - Orders: Market, Limit GTC, and Cancel through the Broker V2 endpoints.
 - Data: ticker, trades, OHLCV, orders, fills, and balances.
-- Reconciliation: open/closed orders, trades, balances, and Spot positions.
+- Private Spot data comes from the account and order WebSocket channels.
+  Balances become available after the last page of the current subscription's
+  account snapshot. Order and execution reads cover events received since
+  subscription. A quiet order channel gives no evidence of earlier orders.
 
 Margin, borrowing, derivatives, transfer, withdrawal, deposits, order replace,
 stop orders, scanners, market depth, provider fallback, and Production endpoints
@@ -29,7 +32,8 @@ are rejected before a vendor mutation.
 - Demo WebSockets must use `wspap.okx.com`; `ws.okx.com` is rejected.
 - Spot orders always use `tdMode=cash`; Market amount is base currency through
   `tgtCcy=base_ccy`.
-- Unknown create outcomes are reconciled by `clOrdId` and never blindly retried.
+- An unknown create or cancel outcome keeps the original request pending for a
+  provider callback. The adapter does not query order history or resend it.
 - Installation does not enable public data, private reads, trading, or Market
   orders.
 
@@ -64,6 +68,6 @@ real market, account, and order contracts without test-only feature gates.
 
 ## Rollback
 
-Cancel and reconcile open orders, detach deployment bindings, revoke the Demo
-key, then stop the original Broker Runner service. Never reuse or redirect this
-package to Production.
+Stop new entry, cancel orders with confirmed native identifiers, and retain
+pending outcomes until their original callbacks arrive. Detach deployment
+bindings and revoke the Demo key after outstanding exposure is resolved.
