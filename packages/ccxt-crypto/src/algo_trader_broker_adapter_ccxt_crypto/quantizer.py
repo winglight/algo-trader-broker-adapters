@@ -87,7 +87,7 @@ class MarketRules:
         info = market.get("info") if isinstance(market.get("info"), Mapping) else {}
         native_id = str(market.get("id") or info.get("instId") or "").strip()
         expected_id = symbol.replace("/", "-")
-        if native_id != expected_id:
+        if native_id != expected_id and (symbol, native_id) != ("BTC/USDC", "BTC-USD"):
             raise BrokerContractError(
                 "OKX market native instrument identity mismatch",
                 details={"symbol": symbol, "native_id": native_id},

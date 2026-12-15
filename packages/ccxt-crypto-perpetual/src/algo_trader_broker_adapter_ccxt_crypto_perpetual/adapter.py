@@ -38,17 +38,15 @@ from .mapping import (
     order_update,
     position_contracts,
     position_payload,
+    timestamp,
 )
 from .private_state import Snapshot, push_rows, remember
-from .quantizer import PerpetualMarketRules, canonical, instrument_id, native_identifier
+from .quantizer import NATIVE_SWAPS, PerpetualMarketRules, canonical, instrument_id, native_identifier
 from .settings import CCXTCryptoPerpetualSettings
 
 LOGGER = logging.getLogger(__name__)
 
-_SYMBOL_BY_INSTRUMENT = {
-    "crypto-perpetual:BTC-USDT:USDT:OKX": "BTC/USDT:USDT",
-    "crypto-perpetual:ETH-USDT:USDT:OKX": "ETH/USDT:USDT",
-}
+_SYMBOL_BY_INSTRUMENT = {instrument_id(symbol): symbol for symbol in NATIVE_SWAPS}
 
 # The risk domain expires funding inputs after 60 seconds. Refreshing on the
 # account snapshot freshness window (60 seconds by default) guarantees a stale-data
@@ -225,7 +223,7 @@ class PerpetualContext:
 
     async def ensure_connected(self) -> None:
         if not self._connected:
-            raise BrokerConnectionError("OKX Demo perpetual adapter is not connected")
+            raise BrokerConnectionError("OKX perpetual adapter is not connected")
 
     def connection_state_snapshot(self) -> BrokerConnectionState:
         return BrokerConnectionState(
@@ -234,8 +232,13 @@ class PerpetualContext:
             state=self._state,
             connected_since=self._connected_since,
             reconnect_reason=self._reconnect_reason,
-            host="OKX Demo" if self._connected else None,
+            host=("OKX Demo" if self._settings.sandbox else "OKX Production") if self._connected else None,
         )
+
+    def funding_ledger_coverage(self) -> str:
+        if not self._settings.sandbox and callable(getattr(self._client, "fetch_funding_bills", None)):
+            return "broker_bill_read"
+        return "unavailable"
 
     def connection_diagnostics(self) -> dict[str, Any]:
         account_age, position_age = self._private_ages()
@@ -249,7 +252,7 @@ class PerpetualContext:
             "accountObservationAgeSeconds": account_age,
             "positionObservationAgeSeconds": position_age,
             "orderCoverage": "callbacks_only",
-            "fundingLedgerCoverage": "unavailable",
+            "fundingLedgerCoverage": self.funding_ledger_coverage(),
             "metadataHashes": dict(self._market_metadata_hashes),
             "policyReadback": dict(self._policy_readback),
             "lastStreamFailure": dict(self._last_stream_failure),
@@ -321,6 +324,8 @@ class PerpetualContext:
         account_config = policy_reads[0]
         account_level = str(account_config.get("acctLv") or "")
         account_mode_matches = account_level in {"2", "3"} and account_config.get("posMode") == "net_mode"
+        if "BTC/USD:USDC" in rules and account_config.get("settleCcy") != "USDC":
+            raise BrokerConnectionError("OKX USD-margined settlement currency differs from the configured product")
         uid = str(account_config.get("uid") or "")
         if not uid or (self._account_uid and self._account_uid != uid):
             raise BrokerConnectionError("OKX perpetual configured account identity is missing or changed")
@@ -345,7 +350,7 @@ class PerpetualContext:
                 }
             )
             symbol_matches = (
-                not bool(mode.get("hedged")) and margin_mode == "isolated" and values == ["2"]
+                not bool(mode.get("hedged")) and margin_mode == "isolated" and values == [str(self._settings.fixed_leverage)]
             )
             matches = matches and symbol_matches
             symbols[symbol] = {
@@ -402,8 +407,8 @@ class PerpetualContext:
                 "rollPolicyId": None,
                 "venue": "OKX",
                 "baseCurrency": rule.symbol.split("/", 1)[0],
-                "quoteCurrency": "USDT",
-                "settlementCurrency": "USDT",
+                "quoteCurrency": rule.symbol.split("/", 1)[1].split(":", 1)[0],
+                "settlementCurrency": rule.symbol.split(":", 1)[1],
                 "underlyingInstrumentId": None,
                 "expiry": None,
                 "strike": None,
@@ -420,7 +425,7 @@ class PerpetualContext:
                 "minimumQuantity": canonical(rule.minimum_quantity),
                 "minimumNotional": None,
                 "tradingCalendarId": "CRYPTO_24X7",
-                "valuationPolicyId": "crypto.perpetual.linear.usdt.v1",
+                "valuationPolicyId": f"crypto.perpetual.linear.{rule.symbol.split(':', 1)[1].lower()}.v1",
                 "active": rule.active,
             }
             for rule in self._rules.values()
@@ -449,6 +454,14 @@ class PerpetualContext:
         if symbol not in self._settings.allowed_symbols:
             raise BrokerConnectionError("Perpetual instrument is not allowlisted")
         return await self._client.fetch_ticker(symbol)
+
+    async def watch_ticker(self, symbol: str) -> Mapping[str, Any]:
+        await self.ensure_connected()
+        return await self._client.watch_ticker(symbol)
+
+    async def watch_ohlcv(self, symbol: str, timeframe: str) -> list[list[Any]]:
+        await self.ensure_connected()
+        return await self._client.watch_ohlcv(symbol, timeframe)
 
     async def fetch_ohlcv(
         self,
@@ -589,7 +602,7 @@ class PerpetualContext:
             )
         except BrokerConnectionError:
             raise BrokerOrderError(
-                "OKX Demo perpetual order outcome is unknown; await the original provider callback",
+                "OKX perpetual order outcome is unknown; await the original provider callback",
                 code="order_outcome_unknown",
                 details={"client_order_id": full_client_order_id, "callback_required": True, "retry_allowed": False},
             ) from None
@@ -601,7 +614,7 @@ class PerpetualContext:
         )
         if not update["identity"]["brokerOrderId"]:
             raise BrokerOrderError(
-                "OKX Demo perpetual order acknowledgement has no order ID",
+                "OKX perpetual order acknowledgement has no order ID",
                 code="order_outcome_unknown",
                 details={"client_order_id": full_client_order_id, "callback_required": True, "retry_allowed": False},
             )
@@ -621,7 +634,7 @@ class PerpetualContext:
         if not broker_order_id or not command_id:
             raise BrokerOrderError("Broker order ID and command ID are required")
         pending = BrokerOrderError(
-            "OKX Demo perpetual cancel outcome is unknown; await the original provider callback",
+            "OKX perpetual cancel outcome is unknown; await the original provider callback",
             code="cancel_outcome_unknown",
             details={"broker_order_id": broker_order_id, "callback_required": True, "retry_allowed": False},
         )
@@ -687,10 +700,60 @@ class PerpetualContext:
 
     async def funding_ledger_v1(self) -> list[dict[str, Any]]:
         await self.ensure_connected()
-        raise BrokerCapabilityError(
-            "OKX private streams do not provide itemized funding receipts",
-            code="funding_ledger_unavailable",
-        )
+        read_bills = getattr(self._client, "fetch_funding_bills", None)
+        if self._settings.sandbox or not callable(read_bills):
+            raise BrokerCapabilityError(
+                "OKX itemized funding receipts are unavailable in this connection",
+                code="funding_ledger_unavailable",
+            )
+        generation = self._generation
+        bills: dict[str, dict[str, Any]] = {}
+        for rule in self._rules.values():
+            currency = rule.symbol.rsplit(":", 1)[1]
+            for subtype in ("173", "174"):
+                for row in await read_bills(rule.native_instrument_id, subtype):
+                    if (row.get("instId") != rule.native_instrument_id or row.get("subType") != subtype
+                            or row.get("instType") != "SWAP" or row.get("ccy") != currency
+                            or row.get("pnl") in (None, "") or row.get("ts") in (None, "")):
+                        raise BrokerConnectionError("OKX returned an unattributable funding bill")
+                    bill_id = str(row["billId"])
+                    event = timestamp(row["ts"])
+                    observed = timestamp()
+                    amount = decimal(row["pnl"])
+                    if (subtype == "173" and amount > 0) or (subtype == "174" and amount < 0):
+                        raise BrokerConnectionError("OKX funding side conflicts with the signed bill amount")
+                    entry = {
+                        "schemaVersion": "funding-ledger-entry.v1",
+                        "fundingEntryId": f"{self._settings.execution_target_id}:{bill_id}",
+                        "brokerLedgerId": bill_id,
+                        "accountId": self._settings.account_id,
+                        "executionTargetId": self._settings.execution_target_id,
+                        "instrumentId": instrument_id(rule.symbol),
+                        "amountDecimal": canonical(amount),
+                        "currency": currency,
+                        "source": "BROKER_ACTUAL",
+                        "eventTime": event,
+                        "availableAt": observed,
+                        "reconciledAt": observed,
+                    }
+                    if bill_id in bills and any(bills[bill_id][key] != entry[key]
+                                                for key in ("instrumentId", "amountDecimal", "eventTime", "currency")):
+                        raise BrokerConnectionError("OKX returned conflicting funding bills")
+                    bills.setdefault(bill_id, entry)
+        if generation != self._generation:
+            raise BrokerConnectionError("OKX connection changed while reading funding bills")
+        return sorted(bills.values(), key=lambda entry: (entry["eventTime"], entry["brokerLedgerId"]))
+
+    async def strategy_market_state_v1(self, instrument: str) -> dict[str, Any]:
+        risks = await self.position_risk_v1()
+        if instrument not in {instrument_id(rule.symbol) for rule in self._rules.values()}:
+            raise BrokerConnectionError("OKX perpetual instrument is unavailable")
+        position = next((item for item in risks if item["instrumentId"] == instrument), None)
+        return {
+            "accountId": self._settings.account_id,
+            "executionTargetId": self._settings.execution_target_id,
+            "positionDecimal": position["signedContractsDecimal"] if position is not None else "0",
+        }
 
     def _start_private_streams(self, generation: int) -> None:
         self._stream_tasks = [
@@ -822,9 +885,10 @@ class PerpetualContext:
                     raise BrokerConnectionError("OKX account callback lacks currency details")
                 balances.extend(details)
             self._account.accept(frame, balances, identity="ccy", observed_at=now)
-            usdt = self._account.rows.get("USDT")
-            if usdt is not None and any(usdt.get(field) in (None, "") for field in ("eq", "cashBal", "availEq")):
-                raise BrokerConnectionError("OKX USDT funds fields are incomplete")
+            for currency in {symbol.split(":", 1)[1] for symbol in self._settings.allowed_symbols}:
+                balance = self._account.rows.get(currency)
+                if balance is not None and any(balance.get(field) in (None, "") for field in ("eq", "cashBal", "availEq")):
+                    raise BrokerConnectionError(f"OKX {currency} funds fields are incomplete")
             return
         rows = push_rows(frame, "positions", self._account_uid)
         allowed = {rule.native_instrument_id for rule in self._rules.values()}
@@ -834,7 +898,7 @@ class PerpetualContext:
             if position_contracts(row) and (
                 row["instId"] not in allowed or row.get("instType") != "SWAP"
                 or row.get("posSide") != "net" or row.get("mgnMode") != "isolated"
-                or str(row.get("lever") or "") != "2"
+                or str(row.get("lever") or "") != str(self._settings.fixed_leverage)
             ):
                 raise BrokerConnectionError("Unexpected non-flat OKX perpetual position")
         self._positions.accept(frame, rows, identity="instId", observed_at=now)
@@ -880,12 +944,19 @@ class PerpetualContext:
         remember(self._fills, key, mapped)
 
     def _legacy_fill(self, mapped: Mapping[str, Any]) -> TradeUpdate:
+        metadata = self._trade_metadata(instrument_id=str(mapped["instrumentId"]))
+        metadata["native"].update({
+            "fillPriceDecimal": mapped["priceDecimal"],
+            "fillQuantityDecimal": mapped["quantityDecimal"],
+        })
+        if mapped["feeDecimal"] is not None:
+            metadata["native"]["fee"] = {"amount": mapped["feeDecimal"], "currency": mapped["feeCurrency"]}
         return TradeUpdate(
             adapter_id=self.adapter_id,
             adapter_order_id=mapped["orderIdentity"]["brokerOrderId"],
             adapter_execution_id=mapped["brokerExecutionId"],
-            adapter_metadata=self._trade_metadata(instrument_id=str(mapped["instrumentId"])),
-            status="FILLED",
+            adapter_metadata=metadata,
+            status=None,
             last_fill_price=float(mapped["priceDecimal"]),
             last_fill_quantity=float(mapped["quantityDecimal"]),
             commission=float(mapped["feeDecimal"]) if mapped["feeDecimal"] is not None else None,
@@ -1059,18 +1130,18 @@ class PerpetualContext:
         await self.ensure_connected()
         self._validate_private_observations()
         _, risks = self._position_observations()
-        usdt = self._account.rows.get("USDT", {})
-        values = [
-            ("NetLiquidation", canonical(decimal(usdt.get("eq")))),
-            ("AvailableFunds", canonical(decimal(usdt.get("availEq")))),
-        ]
-        if risks is not None:
-            values.append(("InitialMargin", canonical(sum(decimal(row["initialMarginDecimal"]) for row in risks))))
-        summary = [
-            AccountSummaryItem(account=account or self._settings.account_id, tag=tag,
-                value=value, currency="USDT")
-            for tag, value in values
-        ]
+        summary = []
+        for currency in sorted({symbol.split(":", 1)[1] for symbol in self._settings.allowed_symbols}):
+            balance = self._account.rows.get(currency, {})
+            values = [
+                ("NetLiquidation", canonical(decimal(balance.get("eq")))),
+                ("AvailableFunds", canonical(decimal(balance.get("availEq")))),
+            ]
+            if risks is not None:
+                margin = sum(decimal(row["initialMarginDecimal"]) for row in risks if row["settlementCurrency"] == currency)
+                values.append(("InitialMargin", canonical(margin)))
+            summary.extend(AccountSummaryItem(account=account or self._settings.account_id, tag=tag,
+                            value=value, currency=currency) for tag, value in values)
         summary.append(
             AccountSummaryItem(
                 account=account or self._settings.account_id,
@@ -1110,7 +1181,7 @@ class PerpetualContext:
                 symbol=item["instrumentId"],
                 sec_type="CRYPTO_PERPETUAL",
                 exchange="OKX",
-                currency="USDT",
+                currency=item["settlementCurrency"],
                 position=float(item["quantityDecimal"]),
                 avg_cost=float(item["averagePriceDecimal"] or 0),
             )
@@ -1125,6 +1196,19 @@ class PerpetualContext:
             for item in self._orders.values()
             if item["status"] in {"PENDING_SUBMIT", "SUBMITTED", "PARTIALLY_FILLED"}
         ]
+
+    async def read_strategy_order(self, instrument: str, client_order_id: str) -> list[TradeUpdate]:
+        await self.ensure_connected()
+        symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
+        rule = self._rules.get(symbol)
+        if rule is None:
+            raise BrokerConnectionError("The retained OKX perpetual instrument is unavailable")
+        order, trades = await self._client.read_order_snapshot(symbol, rule.native_instrument_id, client_order_id)
+        target = self._settings.execution_target_id
+        observed = order_update({"info": order["info"], "symbol": symbol}, execution_target_id=target)
+        return [self._legacy_update(observed), *(
+            self._legacy_fill(fill({"info": trade["info"], "symbol": symbol}, execution_target_id=target)) for trade in trades
+        )]
 
     async def request_completed_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()

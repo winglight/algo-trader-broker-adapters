@@ -13,6 +13,13 @@ from typing import Any
 from algo_trader_broker_sdk import BrokerContractError, BrokerOrderError
 
 _NATIVE_ID = re.compile(r"^[A-Za-z0-9]+$")
+NATIVE_SWAPS = {
+    "BTC/USDT:USDT": "BTC-USDT-SWAP",
+    "ETH/USDT:USDT": "ETH-USDT-SWAP",
+    "BTC/USDC:USDC": "BTC-USDC-SWAP",
+    "BTC/USD:USDC": "BTC-USD_UM-SWAP",
+}
+SYMBOL_BY_NATIVE_SWAP = {native: symbol for symbol, native in NATIVE_SWAPS.items()}
 
 
 def canonical(value: Any) -> str:
@@ -31,11 +38,10 @@ def canonical(value: Any) -> str:
 
 
 def instrument_id(symbol: str) -> str:
-    if symbol == "BTC/USDT:USDT":
-        return "crypto-perpetual:BTC-USDT:USDT:OKX"
-    if symbol == "ETH/USDT:USDT":
-        return "crypto-perpetual:ETH-USDT:USDT:OKX"
-    raise BrokerContractError("Perpetual symbol is not allowlisted")
+    native = NATIVE_SWAPS.get(symbol)
+    if native is None:
+        raise BrokerContractError("Perpetual symbol is not allowlisted")
+    return f"crypto-perpetual:{native.removesuffix('-SWAP')}:{symbol.split(':', 1)[1]}:OKX"
 
 
 def native_identifier(value: Any, *, maximum_length: int) -> str:
@@ -64,17 +70,24 @@ class PerpetualMarketRules:
         info = market.get("info") if isinstance(market.get("info"), Mapping) else {}
         if not bool(market.get("swap")) or bool(market.get("future")):
             raise BrokerContractError("Market must be a perpetual swap")
-        if not bool(market.get("linear")) or bool(market.get("inverse")):
-            raise BrokerContractError("Market must be linear and not inverse")
-        if str(market.get("settle") or info.get("settleCcy") or "").upper() != "USDT":
-            raise BrokerContractError("Market settlement currency must be USDT")
-        if str(info.get("ctType") or "linear").lower() != "linear":
-            raise BrokerContractError("OKX ctType must be linear")
         native_id = str(market.get("id") or info.get("instId") or "").strip()
-        if native_id not in {"BTC-USDT-SWAP", "ETH-USDT-SWAP"}:
+        if NATIVE_SWAPS.get(symbol) != native_id:
             raise BrokerContractError("Unexpected OKX perpetual native instrument")
+        settle = symbol.split(":", 1)[1]
+        quote = symbol.split(":", 1)[0].split("/", 1)[1]
+        native_type = str(info.get("ctType") or "").lower()
+        if bool(market.get("inverse")) or not (
+            (native_type == "linear" and settle != quote)
+            or (bool(market.get("linear")) and native_type in {"", "linear"})
+        ):
+            raise BrokerContractError("Market must be linear and not inverse")
+        if str(market.get("settle") or info.get("settleCcy") or "").upper() != settle:
+            raise BrokerContractError("Market settlement currency differs from the requested product")
+        native_base = str(info.get("ctValCcy") or "").upper()
+        if native_base and native_base != symbol.split("/", 1)[0]:
+            raise BrokerContractError("OKX linear swap face value must use its base asset")
         try:
-            multiplier = Decimal(str(market.get("contractSize") or info.get("ctVal")))
+            multiplier = Decimal(str(info.get("ctVal") or market.get("contractSize"))) * Decimal(str(info.get("ctMult") or "1"))
             tick = Decimal(str(info.get("tickSz")))
             step = Decimal(str(info.get("lotSz")))
             minimum = Decimal(str(info.get("minSz")))

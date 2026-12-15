@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from algo_trader_broker_adapter_ccxt_crypto.client import OKXDemoClient, _exchange_config
@@ -135,6 +136,65 @@ def test_client_enables_and_verifies_okx_demo_before_io(caplog) -> None:
         getattr(record, "event", None) == "broker.crypto.sandbox_host_verified"
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_okx_live_spot_uses_production_urls_and_explicit_usdc_payload():
+    pytest.importorskip("ccxt.pro")
+    config = CCXTCryptoSettings.from_mapping(settings(
+        live=True, sandbox=False, allowed_symbols=["BTC/USDC"],
+        execution_target_id="", market_data_target_id="",
+    ))
+    client = OKXDemoClient(config)
+    try:
+        async def reply(path, api="public", method="GET", params=None, headers=None, body=None, config=None):
+            assert path == "trade/batch-orders" and api == "private" and method == "POST"
+            assert len(params) == 1
+            params = params[0]
+            assert params["instId"] == "BTC-USD"
+            assert params["tradeQuoteCcy"] == "USDC"
+            assert params["sz"] == "0.01234567"
+            return {"code": "0", "data": [{"ordId": "test-live-1", "clOrdId": "offline", "sCode": "0"}]}
+
+        client.exchange.request = AsyncMock(side_effect=reply)
+        client.exchange.set_markets([client.exchange.parse_market({
+            "instType": "SPOT", "instId": "BTC-USD", "state": "live",
+            "baseCcy": "BTC", "quoteCcy": "USD", "tickSz": "0.1",
+            "lotSz": "0.00000001", "minSz": "0.00001", "tradeQuoteCcyList": ["USDC"],
+        }) | {"symbol": "BTC/USDC"}])
+        assert client.private_ws_exchange.get_url("orders", "private").startswith("wss://ws.okx.com")
+        assert "x-simulated-trading" not in client.exchange.headers
+        await client.create_order("BTC/USDC", "limit", "buy", "0.01234567", "60000",
+                                  {"tdMode": "cash", "clOrdId": "offline", "tradeQuoteCcy": "USDC"})
+        assert client.exchange.request.await_count == 1
+        client.exchange.headers["x-simulated-trading"] = "1"
+        with pytest.raises(BrokerContractError, match="header differs"):
+            await client.create_order("BTC/USDC", "limit", "buy", "0.01234567", "60000",
+                                      {"tdMode": "cash", "clOrdId": "offline", "tradeQuoteCcy": "USDC"})
+        assert client.exchange.request.await_count == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_ccxt_candle_retains_native_close_and_uses_utc_websocket_channel():
+    pytest.importorskip("ccxt.pro")
+    client = OKXDemoClient(parsed_settings())
+    try:
+        raw_bar = ["0", "60000", "60100", "59900", "60025", "0.4", "0.4", "24000", "1"]
+        exchange = client.bar_ws_exchange
+        market = exchange.parse_market({"instType": "SPOT", "instId": "BTC-USDT", "state": "live",
+                                       "baseCcy": "BTC", "quoteCcy": "USDT"})
+        exchange.set_markets([market])
+        exchange.newUpdates = False
+        exchange.subscribe = AsyncMock(return_value=[])
+        await client.watch_ohlcv("BTC/USDT", "6h")
+        assert exchange.subscribe.await_args.args[1:3] == ("candle6Hutc", "candle6Hutc")
+        assert exchange.parse_ohlcv(raw_bar, market)[6] is True
+        raw_bar[8] = "0"
+        assert client.exchange.parse_ohlcv(raw_bar, market)[6] is False
+    finally:
+        await client.close()
 
 
 def test_client_isolates_rest_and_websocket_boundaries() -> None:

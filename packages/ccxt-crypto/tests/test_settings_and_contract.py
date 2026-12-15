@@ -26,9 +26,9 @@ def test_manifest_is_paper_crypto_spot() -> None:
 @pytest.mark.parametrize(
     ("override", "message"),
     [
-        ({"exchange_id": "binance"}, "only OKX Demo"),
-        ({"sandbox": False}, "sandbox must remain true"),
-        ({"live": True}, "live must remain false"),
+        ({"exchange_id": "binance"}, "only OKX"),
+        ({"sandbox": False}, "requires sandbox"),
+        ({"live": True}, "requires sandbox"),
         ({"allowed_symbols": "SOL/USDT"}, "allowed_symbols"),
     ],
 )

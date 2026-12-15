@@ -1,4 +1,4 @@
-"""Small CCXT/CCXT Pro boundary fixed to OKX Demo linear swaps."""
+"""CCXT/CCXT Pro transport for OKX linear swaps."""
 
 from __future__ import annotations
 
@@ -12,6 +12,9 @@ from typing import Any
 
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerError, BrokerOrderError
 
+from .candles import ConfirmedCandles, use_utc_candle_channels
+from .connection_mode import configure_okx_connection, verify_okx_connection
+from .quantizer import NATIVE_SWAPS
 from .settings import CCXTCryptoPerpetualSettings
 
 LOGGER = logging.getLogger(__name__)
@@ -30,21 +33,42 @@ class OKXDemoPerpetualClient:
             import ccxt.pro as ccxtpro
         except ImportError as exc:  # pragma: no cover - packaging boundary
             raise RuntimeError("ccxt==4.5.56 with CCXT Pro is required") from exc
+        self._settings = settings
         config = {
             "apiKey": settings.api_key,
             "secret": settings.secret,
             "password": settings.passphrase,
             "enableRateLimit": True,
             "timeout": settings.request_timeout_ms,
-            "headers": {"x-simulated-trading": "1"},
             "options": {
                 "defaultType": "swap",
                 "fetchMarkets": {"types": ["spot", "swap"]},
                 "adjustForTimeDifference": True,
             },
         }
-        self._exchange = ccxtasync.okx(config)
-        self._public_ws_exchange = ccxtpro.okx(config)
+        class RestExchange(ConfirmedCandles, ccxtasync.okx):
+            pass
+
+        self._exchange = RestExchange(config)
+
+        class PublicExchange(ConfirmedCandles, ccxtpro.okx):
+            async def watch_native_index(self, index_id):
+                channel = "index-tickers"
+                key = f"native-index:{index_id}"
+                request = {"op": "subscribe", "args": [{"channel": channel, "instId": index_id}]}
+                return await self.watch(self.get_url(channel, "public"), key, request, key)
+
+            def handle_ticker(self, client, message):
+                arg = message.get("arg") or {}
+                if arg.get("channel") != "index-tickers":
+                    return super().handle_ticker(client, message)
+                for row in message.get("data") or []:
+                    if row.get("instId") == arg.get("instId") and row.get("idxPx"):
+                        client.resolve({"indexPrice": row["idxPx"], "timestamp": row.get("ts")},
+                                       f"native-index:{row['instId']}")
+
+        self._public_ws_exchange = PublicExchange(config)
+        use_utc_candle_channels(self._public_ws_exchange)
         self._private_frames = {stream: deque() for stream in _PRIVATE_CHANNELS}
         self._private_overflow: set[str] = set()
         self._orders_subscribed = asyncio.Event()
@@ -88,10 +112,9 @@ class OKXDemoPerpetualClient:
 
         self._private_factory = lambda: PrivateExchange(config)
         self._private_ws_exchanges = {stream: self._private_factory() for stream in _PRIVATE_CHANNELS}
-        self._exchange.set_sandbox_mode(True)
-        self._public_ws_exchange.set_sandbox_mode(True)
-        for websocket in self._private_ws_exchanges.values():
-            websocket.set_sandbox_mode(True)
+        configure_okx_connection(self._exchange, sandbox=settings.sandbox, websocket=False)
+        for websocket in (self._public_ws_exchange, *self._private_ws_exchanges.values()):
+            configure_okx_connection(websocket, sandbox=settings.sandbox, websocket=True)
         self._semaphore = asyncio.Semaphore(4)
         boundaries = (
             "public",
@@ -114,13 +137,19 @@ class OKXDemoPerpetualClient:
 
     async def load_markets(self) -> dict[str, Any]:
         available = await self._read("fetch_markets")
-        allowed_ids = {
-            "BTC-USDT-SWAP",
-            "ETH-USDT-SWAP",
-            "BTC-USDT",
-            "ETH-USDT",
-        }
-        selected = [market for market in available if str(market.get("id") or "") in allowed_ids]
+        requested = self._settings.allowed_symbols
+        allowed_ids = {NATIVE_SWAPS[symbol] for symbol in requested}
+        index_ids = {symbol.split(":", 1)[0].replace("/", "-") for symbol in requested}
+        selected = [market for market in available if str(market.get("id") or "") in allowed_ids | index_ids]
+        if "BTC/USD:USDC" in requested:
+            config = await self.fetch_account_config()
+            if config.get("settleCcy") != "USDC":
+                raise BrokerConnectionError("OKX USD-margined contracts are not configured to settle in USDC")
+            selected = [
+                {**market, "symbol": "BTC/USD:USDC", "settle": "USDC", "settleId": "USDC"}
+                if market["id"] == "BTC-USD_UM-SWAP" else market
+                for market in selected
+            ]
         markets = self._exchange.set_markets(selected)
         websockets = {
             item
@@ -135,7 +164,7 @@ class OKXDemoPerpetualClient:
             websocket.set_markets(selected)
         return {
             symbol: markets[symbol]
-            for symbol in ("BTC/USDT:USDT", "ETH/USDT:USDT")
+            for symbol in requested
             if symbol in markets
         }
 
@@ -190,6 +219,24 @@ class OKXDemoPerpetualClient:
     async def fetch_funding_rate(self, symbol: str) -> dict[str, Any]:
         return dict(await self._read("fetch_funding_rate", symbol))
 
+    async def fetch_funding_bills(self, native_symbol: str, subtype: str) -> list[Mapping[str, Any]]:
+        # The OKX account-bills endpoint returns the most recent seven days.
+        requested = {"instType": "SWAP", "instId": native_symbol, "subType": subtype, "limit": "100"}
+        result = []
+        for _ in range(10):
+            response = await self._read("private_get_account_bills", requested)
+            page = response.get("data") if isinstance(response, Mapping) and response.get("code") == "0" else None
+            if not isinstance(page, list) or any(not isinstance(row, Mapping) or not row.get("billId") for row in page):
+                raise BrokerConnectionError("OKX funding bill response is incomplete")
+            result.extend(page)
+            if len(page) < 100:
+                return result
+            cursor = page[-1]["billId"]
+            if requested.get("after") == cursor:
+                raise BrokerConnectionError("OKX funding bill pagination did not advance")
+            requested = {**requested, "after": cursor}
+        raise BrokerConnectionError("OKX funding bill coverage exceeds the read budget")
+
     async def fetch_mark_price(self, symbol: str) -> dict[str, Any]:
         return dict(await self._read("fetch_mark_price", symbol))
 
@@ -197,7 +244,7 @@ class OKXDemoPerpetualClient:
         return dict(await self._read("fetch_ticker", symbol))
 
     async def fetch_index_price(self, symbol: str) -> dict[str, Any]:
-        index_instrument_id = symbol.split("/", 1)[0] + "-USDT"
+        index_instrument_id = symbol.split(":", 1)[0].replace("/", "-")
         response = await self._read(
             "public_get_market_index_tickers",
             {"instId": index_instrument_id},
@@ -222,6 +269,12 @@ class OKXDemoPerpetualClient:
     ) -> list[list[Any]]:
         return list(await self._read("fetch_ohlcv", symbol, timeframe, since, limit))
 
+    async def watch_ohlcv(self, symbol: str, timeframe: str) -> list[list[Any]]:
+        return list(await self._watch("watch_ohlcv", symbol, timeframe))
+
+    async def watch_ticker(self, symbol: str) -> Mapping[str, Any]:
+        return dict(await self._watch("watch_ticker", symbol))
+
     async def watch_private_frame(self, stream: str) -> Mapping[str, Any]:
         queue = self._private_frames[stream]
         if not queue:
@@ -240,7 +293,7 @@ class OKXDemoPerpetualClient:
         for stream, queue in self._private_frames.items():
             queue.clear()
             websocket = self._private_factory()
-            websocket.set_sandbox_mode(True)
+            configure_okx_connection(websocket, sandbox=self._settings.sandbox, websocket=True)
             self._private_ws_exchanges[stream] = websocket
             self._websocket_generations[f"private_{stream}"] += 1
         await asyncio.gather(*(websocket.close() for websocket in retired.values()))
@@ -256,6 +309,10 @@ class OKXDemoPerpetualClient:
         # swap instrument id (BTC-USDT-SWAP). CCXT derives that id from the
         # Spot-shaped unified symbol while still parsing an index ticker.
         index_symbol = symbol.split(":", 1)[0]
+        # The index can exist without any spot order book in this region.
+        public = getattr(self, "_public_ws_exchange", None)
+        if public is not None:
+            return dict(await self._watch("watch_native_index", index_symbol.replace("/", "-")))
         return dict(
             await self._watch(
                 "watch_mark_price",
@@ -288,8 +345,15 @@ class OKXDemoPerpetualClient:
     async def cancel_order(self, order_id: str, symbol: str) -> dict[str, Any]:
         return dict(await self._call("cancel_order", order_id, symbol))
 
+    async def read_order_snapshot(self, symbol: str, native_instrument: str, client_order_id: str):
+        from .order_snapshot import read_order_snapshot
+
+        return await read_order_snapshot(self._read, symbol, native_instrument, client_order_id)
+
     async def _call(self, method: str, *args: Any) -> Any:
         async with self._semaphore:
+            if method in {"create_order", "cancel_order"}:
+                verify_okx_connection(self._exchange, sandbox=self._settings.sandbox, websocket=False)
             try:
                 return await getattr(self._exchange, method)(*args)
             except BrokerError:
@@ -298,7 +362,7 @@ class OKXDemoPerpetualClient:
                 if method in {"create_order", "cancel_order"} and not self._is_transient(exc):
                     provider_details = self._provider_rejection_details(exc)
                     LOGGER.warning(
-                        "OKX Demo perpetual mutation was rejected",
+                        "OKX perpetual mutation was rejected",
                         extra={
                             "event": "broker.crypto.perpetual_mutation_rejected",
                             "broker.adapter_id": "ccxt_crypto",
@@ -308,7 +372,7 @@ class OKXDemoPerpetualClient:
                         },
                     )
                     raise BrokerOrderError(
-                        f"OKX Demo perpetual rejected {method}",
+                        f"OKX perpetual rejected {method}",
                         code="provider_order_error",
                         details={
                             "operation": method,

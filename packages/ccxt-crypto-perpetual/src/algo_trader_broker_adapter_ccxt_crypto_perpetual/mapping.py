@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .quantizer import PerpetualMarketRules, canonical, instrument_id
+from .quantizer import SYMBOL_BY_NATIVE_SWAP, PerpetualMarketRules, canonical, instrument_id
 
 _STATUS = {
     "open": "SUBMITTED",
@@ -65,10 +65,8 @@ def _symbol(row: Mapping[str, Any]) -> str:
     if symbol:
         return symbol
     native = str(info.get("instId") or "")
-    if native == "BTC-USDT-SWAP":
-        return "BTC/USDT:USDT"
-    if native == "ETH-USDT-SWAP":
-        return "ETH/USDT:USDT"
+    if native in SYMBOL_BY_NATIVE_SWAP:
+        return SYMBOL_BY_NATIVE_SWAP[native]
     raise ValueError("OKX perpetual payload has no allowlisted symbol")
 
 
@@ -188,6 +186,7 @@ def position_payload(
     execution_target_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     info = _info(position)
+    settlement = rules.symbol.split(":", 1)[1]
     signed = _signed_contracts(position)
     entry = position.get("entryPrice") or info.get("avgPx")
     mark = position.get("markPrice") or info.get("markPx")
@@ -203,7 +202,7 @@ def position_payload(
         "quantityDecimal": canonical(signed),
         "averagePriceDecimal": canonical(decimal(entry)) if signed and entry not in (None, "") else None,
         "markPriceDecimal": canonical(decimal(mark)) if mark not in (None, "") else None,
-        "settlementCurrency": "USDT",
+        "settlementCurrency": settlement,
         "eventTime": event_time,
         "availableAt": timestamp(),
     }
@@ -227,8 +226,8 @@ def position_payload(
     if str(position.get("marginMode") or info.get("mgnMode") or "").lower() != "isolated":
         raise ValueError("Perpetual position is not isolated")
     leverage = decimal(position.get("leverage") or info.get("lever"))
-    if leverage != Decimal(2):
-        raise ValueError("Perpetual position leverage is not fixed 2x")
+    if not Decimal(1) <= leverage <= Decimal(125):
+        raise ValueError("Perpetual position reports an invalid leverage")
     base_exposure = signed * rules.contract_multiplier
     mark_decimal = decimal(mark)
     mark_notional = abs(base_exposure) * mark_decimal
@@ -247,7 +246,7 @@ def position_payload(
         "averageEntryPriceDecimal": canonical(decimal(entry)),
         "markPriceDecimal": canonical(mark_decimal),
         "indexPriceDecimal": canonical(decimal(required_risk_fields["indexPrice"])),
-        "leverageDecimal": "2",
+        "leverageDecimal": canonical(leverage),
         "marginMode": "ISOLATED",
         "positionMode": "ONE_WAY",
         "initialMarginDecimal": canonical(decimal(required_risk_fields["initialMargin"])),
@@ -260,7 +259,7 @@ def position_payload(
         "unrealizedPnlDecimal": canonical(
             signed * rules.contract_multiplier * (mark_decimal - decimal(entry))
         ),
-        "settlementCurrency": "USDT",
+        "settlementCurrency": settlement,
         "maintenanceTierId": str(required_risk_fields["maintenanceTierId"]),
         "metadataVersion": 1,
         "eventTime": event_time,

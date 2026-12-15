@@ -1,4 +1,4 @@
-"""Narrow CCXT Pro client boundary fixed to OKX Demo Trading."""
+"""CCXT Pro transport for separate OKX Demo and production connections."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from urllib.parse import urlparse
 
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError, BrokerError
 
+from algo_trader_broker_adapter_ccxt_crypto_perpetual.candles import ConfirmedCandles, use_utc_candle_channels
+from algo_trader_broker_adapter_ccxt_crypto_perpetual.connection_mode import (
+    configure_okx_connection, verify_okx_connection,
+)
 from .settings import CCXTCryptoSettings
 
 _REST_HOSTS = {"www.okx.com", "openapi.okx.com"}
@@ -83,9 +87,16 @@ class OKXDemoClient:
                 import ccxt.pro as ccxtpro
             except ImportError as exc:  # pragma: no cover - installation failure path
                 raise BrokerConnectionError("ccxt async/pro is not installed") from exc
-            exchange = ccxtasync.okx(_exchange_config(settings))
+            class RestExchange(ConfirmedCandles, ccxtasync.okx):
+                pass
+
+            class CandleExchange(ConfirmedCandles, ccxtpro.okx):
+                pass
+
+            exchange = RestExchange(_exchange_config(settings))
             ws_exchange = ccxtpro.okx(_exchange_config(settings))
-            bar_ws_exchange = ccxtpro.okx(_exchange_config(settings))
+            bar_ws_exchange = CandleExchange(_exchange_config(settings))
+            use_utc_candle_channels(bar_ws_exchange)
             owner = self
 
             class SpotPrivateExchange(ccxtpro.okx):
@@ -128,64 +139,21 @@ class OKXDemoClient:
         self._websocket_generations = {
             boundary: 0 for boundary in ("public", "bar", "private")
         }
-        self.exchange.set_sandbox_mode(True)
+        configure_okx_connection(self.exchange, sandbox=settings.sandbox, websocket=False)
         for websocket in self._unique_websocket_exchanges():
             if websocket is not self.exchange:
-                websocket.set_sandbox_mode(True)
-        self._verify_sandbox()
-        LOGGER.warning(
-            "OKX Demo sandbox host and simulated-trading boundary verified",
+                configure_okx_connection(websocket, sandbox=settings.sandbox, websocket=True)
+            else:
+                verify_okx_connection(websocket, sandbox=settings.sandbox, websocket=True)
+        LOGGER.info(
+            "OKX connection mode and endpoints verified",
             extra={
                 "event": "broker.crypto.sandbox_host_verified",
                 "broker.adapter_id": "ccxt_crypto",
                 "broker.exchange_id": "okx",
-                "broker.environment": "PAPER",
+                "broker.environment": "LIVE" if settings.live else "PAPER",
             },
         )
-
-    def _verify_sandbox(self) -> None:
-        boundaries = [("REST", self.exchange)] + [
-            (f"WebSocket {name}", exchange)
-            for name, exchange in self._websocket_exchanges().items()
-        ]
-        for boundary, exchange in boundaries:
-            options = getattr(exchange, "options", {}) or {}
-            if options.get("sandboxMode") is not True:
-                raise BrokerContractError(f"CCXT OKX {boundary} sandboxMode was not enabled")
-        headers = getattr(self.exchange, "headers", {}) or {}
-        simulated = next(
-            (
-                str(value)
-                for key, value in headers.items()
-                if str(key).strip().lower() == "x-simulated-trading"
-            ),
-            "",
-        )
-        if simulated != "1":
-            raise BrokerContractError("OKX Demo REST header x-simulated-trading=1 is required")
-        urls = getattr(self.exchange, "urls", {}) or {}
-        hostname = str(getattr(self.exchange, "hostname", "") or "").strip().lower()
-        api_hosts = _hosts(
-            urls.get("api") if isinstance(urls, Mapping) else {},
-            hostname=hostname,
-        )
-        rest_hosts = api_hosts & _REST_HOSTS
-        if not rest_hosts:
-            raise BrokerContractError(
-                "CCXT OKX REST host is outside the approved allowlist",
-                details={"approved": sorted(_REST_HOSTS)},
-            )
-        for boundary, websocket in self._websocket_exchanges().items():
-            ws_urls = getattr(websocket, "urls", {}) or {}
-            ws_hostname = str(getattr(websocket, "hostname", "") or "").strip().lower()
-            test_hosts = _hosts(
-                ws_urls.get("test") if isinstance(ws_urls, Mapping) else {},
-                hostname=ws_hostname,
-            )
-            if _DEMO_WS_HOST not in test_hosts or _PRODUCTION_WS_HOST in test_hosts:
-                raise BrokerContractError(
-                    f"OKX Demo {boundary} WebSocket host must be wspap.okx.com"
-                )
 
     def _websocket_exchanges(self) -> dict[str, Any]:
         return {
@@ -203,6 +171,8 @@ class OKXDemoClient:
 
     async def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         async with self._semaphore:
+            if method in {"create_order", "cancel_order"}:
+                verify_okx_connection(self.exchange, sandbox=self.settings.sandbox, websocket=False)
             try:
                 return await getattr(self.exchange, method)(*args, **kwargs)
             except BrokerError:
@@ -300,6 +270,27 @@ class OKXDemoClient:
             {"instType": "SPOT"},
         )
         requested_ids = {symbol.replace("/", "-") for symbol in requested}
+        if "BTC/USDC" in requested:
+            response = await self._read("private_get_account_instruments", {"instType": "SPOT"})
+            eligible = {
+                item["instId"] for item in response.get("data", [])
+                if item.get("instId") in {"BTC-USDC", "BTC-USD"}
+                and item.get("state") == "live"
+                and ("USDC" in (item.get("tradeQuoteCcyList") or [])
+                     or (item["instId"] == "BTC-USDC" and item.get("quoteCcy") == "USDC"
+                         and not item.get("tradeQuoteCcyList")))
+            }
+            # Use the native market verified against the configured connection.
+            # Unified USD books require an explicit quote currency on each order.
+            chosen = next((native_id for native_id in ("BTC-USDC", "BTC-USD")
+                           if native_id in eligible and any(market.get("id") == native_id for market in markets)), None)
+            if not chosen:
+                raise BrokerConnectionError("OKX account instruments do not provide a BTC spot market payable in USDC")
+            markets = [
+                {**market, "symbol": "BTC/USDC"} if market.get("id") == chosen else market
+                for market in markets if market.get("id") != ("BTC-USD" if chosen == "BTC-USDC" else "BTC-USDC")
+            ]
+            requested_ids.add(chosen)
         selected = [
             market
             for market in markets
@@ -372,6 +363,11 @@ class OKXDemoClient:
     async def cancel_order(self, order_id: str, symbol: str) -> Mapping[str, Any]:
         return await self._call("cancel_order", order_id, symbol, {"tdMode": "cash"})
 
+    async def read_order_snapshot(self, symbol: str, native_instrument: str, client_order_id: str):
+        from algo_trader_broker_adapter_ccxt_crypto_perpetual.order_snapshot import read_order_snapshot
+
+        return await read_order_snapshot(self._read, symbol, native_instrument, client_order_id)
+
     async def watch_ticker(self, symbol: str) -> Mapping[str, Any]:
         return await self._watch("watch_ticker", symbol)
 
@@ -404,9 +400,8 @@ class OKXDemoClient:
         if self._private_exchange_factory is not None:
             retired = self.private_ws_exchange
             self.private_ws_exchange = self._private_exchange_factory()
-            self.private_ws_exchange.set_sandbox_mode(True)
+            configure_okx_connection(self.private_ws_exchange, sandbox=self.settings.sandbox, websocket=True)
             self._websocket_generations["private"] += 1
-            self._verify_sandbox()
             await retired.close()
 
     def _clear_spot_private_frames(self) -> None:
@@ -528,8 +523,8 @@ class OKXDemoClient:
             hostname=ws_hostname,
         )
         return {
-            "sandboxMode": True,
-            "simulatedTradingHeader": True,
+            "sandboxMode": self.settings.sandbox,
+            "simulatedTradingHeader": self.settings.sandbox,
             "restHostsApproved": bool(api_hosts & _REST_HOSTS),
-            "demoWebsocket": _DEMO_WS_HOST in test_hosts and _PRODUCTION_WS_HOST not in test_hosts,
+            "demoWebsocket": self.settings.sandbox and _DEMO_WS_HOST in test_hosts and _PRODUCTION_WS_HOST not in test_hosts,
         }

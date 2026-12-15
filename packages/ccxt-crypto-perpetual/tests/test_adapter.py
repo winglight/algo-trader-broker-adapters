@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 from ati_shared_sdk.common.schemas.crypto_perpetual import (
+    FundingLedgerEntryV1,
     PerpetualPositionRiskV1,
 )
 from ati_shared_sdk.common.schemas.multi_asset_market_data import (
@@ -23,6 +24,7 @@ from algo_trader_broker_adapter_ccxt_crypto_perpetual.adapter import (
 from algo_trader_broker_adapter_ccxt_crypto_perpetual.client import (
     OKXDemoPerpetualClient,
 )
+from algo_trader_broker_adapter_ccxt_crypto_perpetual.order_snapshot import read_order_snapshot
 from algo_trader_broker_adapter_ccxt_crypto_perpetual.quantizer import (
     PerpetualMarketRules,
     native_identifier,
@@ -38,6 +40,35 @@ from algo_trader_broker_adapter_ccxt_crypto_perpetual.settings import (
 )
 
 from .fakes import FakeBackend, market
+
+
+@pytest.mark.asyncio
+async def test_order_snapshot_looks_up_client_id_and_requires_complete_native_fills():
+    client_id = "ati123"
+    symbol, native_id = "BTC/USDC:USDC", "BTC-USDC-SWAP"
+    order = {"info": {"ordId":"10001", "instId":native_id, "clOrdId":client_id,
+                      "uTime":"1770000001000", "state":"filled", "side":"sell", "accFillSz":"1.23"}}
+    row = {"ordId":"10001","instId":native_id,"tradeId":"201","side":"sell","fillTime":"1770000001000",
+           "fillSz":"1.23","fillPx":"60900.1","fee":"-0.086","feeCcy":"USDC"}
+    read = AsyncMock(side_effect=[order, [{"info": row}]])
+    result = await read_order_snapshot(read, symbol, native_id, client_id)
+    assert result == (order, [{"info": row}])
+    assert [call.args for call in read.await_args_list] == [
+        ("fetch_order", client_id, symbol, {"clientOrderId":client_id}),
+        ("fetch_order_trades", "10001", symbol, None, 100),
+    ]
+
+    read.side_effect = [order, [{"info": {**row,"fillSz":"0.61"}}]]
+    with pytest.raises(BrokerConnectionError, match="incomplete native executions"):
+        await read_order_snapshot(read, symbol, native_id, client_id)
+
+    large_order = {"info": {**order["info"], "accFillSz":"1.01"}}
+    fills = [{"info": {**row, "tradeId":str(i), "billId":str(999-i), "fillSz":"0.01"}}
+             for i in range(101)]
+    read.reset_mock(side_effect=True)
+    read.side_effect = [large_order, fills[:100], fills[100:]]
+    assert await read_order_snapshot(read, symbol, native_id, client_id) == (large_order, fills)
+    assert read.await_args.args == ("fetch_order_trades", "10001", symbol, None, 100, {"after":"900"})
 
 
 @pytest_asyncio.fixture
@@ -115,7 +146,7 @@ def _order(**overrides: object) -> dict[str, object]:
     return result
 
 
-def test_settings_are_demo_only_one_way_isolated_2x() -> None:
+def test_settings_default_to_demo_one_way_isolated_2x() -> None:
     settings = CCXTCryptoPerpetualSettings.from_mapping(_settings())
     assert settings.fixed_leverage == 2
     assert settings.execution_target_id == "okx-perpetual-demo-paper-1"
@@ -131,6 +162,48 @@ def test_settings_are_demo_only_one_way_isolated_2x() -> None:
     ):
         with pytest.raises(BrokerContractError):
             CCXTCryptoPerpetualSettings.from_mapping(_settings(**overrides))
+
+
+@pytest.mark.asyncio
+async def test_okx_live_linear_swap_transport_reads_distinct_usdc_product() -> None:
+    pytest.importorskip("ccxt.pro")
+    live_settings = {"live": True, "sandbox": False, "allowed_symbols": ["BTC/USDC:USDC"],
+                     "execution_target_id": "", "market_data_target_id": ""}
+    config = CCXTCryptoPerpetualSettings.from_mapping(
+        _settings(**live_settings)
+    )
+    client = OKXDemoPerpetualClient(config)
+    try:
+        assert config.execution_target_id.startswith("okx-perpetual-live-")
+        other = CCXTCryptoPerpetualSettings.from_mapping(_settings(**live_settings, api_key="other-offline-key"))
+        assert other.execution_target_id != config.execution_target_id
+        assert client._private_ws_exchanges["orders"].get_url("orders", "private").startswith("wss://ws.okx.com")
+        assert "x-simulated-trading" not in client._exchange.headers
+        market = client._exchange.parse_market({
+            "instId": "BTC-USDC-SWAP", "instType": "SWAP", "uly": "BTC-USDC",
+            "settleCcy": "USDC", "ctVal": "0.01", "ctMult": "1", "ctValCcy": "BTC",
+            "ctType": "linear", "lotSz": "0.01", "minSz": "0.01", "tickSz": "0.1", "state": "live",
+        })
+        client._exchange.fetch_markets = AsyncMock(return_value=[market])
+        loaded = await client.load_markets()
+        rules = PerpetualMarketRules.from_ccxt("BTC/USDC:USDC", loaded["BTC/USDC:USDC"])
+        assert rules.quantize_contracts("0.23") == Decimal("0.23")
+        assert rules.native_instrument_id == "BTC-USDC-SWAP"
+        client._exchange.request = AsyncMock(return_value={
+            "code": "0", "data": [{"ordId": "test-swap-live", "clOrdId": "offline", "sCode": "0"}],
+        })
+        await client.create_order("BTC/USDC:USDC", "limit", "sell", "0.23", "60000",
+                                  {"tdMode": "isolated", "posSide": "net", "reduceOnly": True, "clOrdId": "offline"})
+        assert client._exchange.request.await_count == 1
+        args = client._exchange.request.await_args.args
+        assert args[:3] == ("trade/batch-orders", "private", "POST")
+        assert len(args[3]) == 1
+        payload = args[3][0]
+        assert payload["instId"] == "BTC-USDC-SWAP"
+        assert payload["sz"] == "0.23"
+        assert payload["reduceOnly"] is True
+    finally:
+        await client.close()
 
 
 def test_market_metadata_requires_linear_usdt_swap_and_broker_contract_step() -> None:
@@ -183,8 +256,13 @@ async def test_index_stream_subscribes_to_okx_index_instrument() -> None:
 @pytest.mark.asyncio
 async def test_perpetual_client_retries_reads_but_not_mutations(monkeypatch) -> None:
     client = object.__new__(OKXDemoPerpetualClient)
+    client._settings = CCXTCryptoPerpetualSettings.from_mapping(_settings())
     client._semaphore = asyncio.Semaphore(1)
     exchange = AsyncMock()
+    exchange.options = {"sandboxMode": True}
+    exchange.headers = {"x-simulated-trading": "1"}
+    exchange.urls = {"api": {"rest": "https://www.okx.com"}}
+    exchange.hostname = "www.okx.com"
     exchange.fetch_time.side_effect = [TimeoutError("temporary"), 1786867200000]
     exchange.create_order.side_effect = TimeoutError("unknown outcome")
     client._exchange = exchange
@@ -260,6 +338,7 @@ async def test_perpetual_websocket_reset_isolated_from_rest_client() -> None:
 @pytest.mark.asyncio
 async def test_perpetual_client_loads_only_swap_and_index_markets() -> None:
     client = object.__new__(OKXDemoPerpetualClient)
+    client._settings = CCXTCryptoPerpetualSettings.from_mapping(_settings())
     client._semaphore = asyncio.Semaphore(1)
     markets = [
         {"id": "BTC-USDT-SWAP", "symbol": "BTC/USDT:USDT"},
@@ -352,6 +431,43 @@ async def test_connect_uses_current_private_snapshots_and_preserves_unknown_fund
             await adapter.funding_ledger_v1()
     finally:
         await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_live_funding_bills_preserve_signed_usdc_amounts(contexts) -> None:
+    symbol = "BTC/USDC:USDC"
+    backend = FakeBackend()
+    now_ms = str(int((datetime.now(UTC) - timedelta(minutes=1)).timestamp() * 1000))
+    native = market(symbol)
+    native.update(id="BTC-USDC-SWAP", settle="USDC")
+
+    async def read_bills(native_id: str, subtype: str) -> list[dict[str, str]]:
+        assert native_id == "BTC-USDC-SWAP"
+        return [{
+            "billId": f"bill-{subtype}",
+            "instId": native_id,
+            "instType": "SWAP",
+            "subType": subtype,
+            "ccy": "USDC",
+            "pnl": "-0.01234567" if subtype == "173" else "0.02345678",
+            "ts": now_ms,
+        }]
+
+    backend.fetch_funding_bills = read_bills
+    adapter = contexts(_settings(sandbox=False, live=True, allowed_symbols=symbol,
+                                execution_target_id="", market_data_target_id=""), backend=backend)
+    adapter._connected = True
+    adapter._rules = {symbol: PerpetualMarketRules.from_ccxt(symbol, native)}
+    assert adapter.funding_ledger_coverage() == "broker_bill_read"
+
+    entries = [FundingLedgerEntryV1.model_validate(row) for row in await adapter.funding_ledger_v1()]
+
+    assert [(entry.currency, entry.amount_decimal) for entry in entries] == [
+        ("USDC", "-0.01234567"), ("USDC", "0.02345678"),
+    ]
+    assert all(entry.source == "BROKER_ACTUAL" for entry in entries)
+    assert all(entry.funding_rate_decimal is None and entry.signed_contracts_decimal is None
+               and entry.mark_notional_decimal is None for entry in entries)
 
 
 @pytest.mark.asyncio
@@ -957,6 +1073,11 @@ async def test_order_and_fill_callbacks_are_scoped_and_deduplicated(contexts) ->
     assert [(item.adapter_execution_id, item.commission) for item in executions] == [
         ("f-1", None), ("f-2", 0.12),
     ]
+    assert all(item.status is None for item in executions)
+    assert executions[1].adapter_metadata["native"] == {
+        "venue": "OKX", "fillPriceDecimal": "55000", "fillQuantityDecimal": "1",
+        "fee": {"amount": "0.12", "currency": "USDT"},
+    }
     assert len(published) == 3
 
 

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 from algo_trader_broker_adapter_ccxt_crypto import CCXTCryptoAdapter
 from algo_trader_broker_sdk import BrokerConnectionError, BrokerOrderError
 
-from .fakes import BALANCE, ORDER, FakeClient, settings
+from .fakes import BALANCE, MARKETS, ORDER, FakeClient, settings
 
 
 @pytest.mark.asyncio
@@ -180,6 +180,7 @@ async def test_perpetual_contract_qualification_and_market_snapshot() -> None:
                 "symbol": "BTC/USDT:USDT",
                 "instrumentId": "crypto-perpetual:BTC-USDT:USDT:OKX",
                 "nativeInstrumentId": "BTC-USDT-SWAP",
+                "settlementCurrency": "USDT",
                 "tickSize": "0.1",
             }
         ]
@@ -515,6 +516,61 @@ async def test_market_order_uses_base_quantity_cash_and_client_identity() -> Non
     assert any(row.adapter_order_id == "10001" for row in orders)
     assert backend.calls == before_read
     await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_live_usdc_spot_accepts_exact_order_and_native_fill_on_unified_book() -> None:
+    backend = FakeClient()
+    symbol = "BTC/USDC"
+    market = deepcopy(MARKETS["BTC/USDT"])
+    market["id"] = "BTC-USD"
+    market["info"]["instId"] = "BTC-USD"
+    backend.load_markets = AsyncMock(return_value={symbol: market})
+    backend.create_order = AsyncMock(return_value={
+        **ORDER, "symbol": symbol, "amount": "0.01234567",
+        "info": {**ORDER["info"], "instId": "BTC-USD", "tradeQuoteCcy": "USDC"},
+    })
+    adapter = CCXTCryptoAdapter(settings(
+        sandbox=False, live=True, allowed_symbols=symbol, execution_target_id="", market_data_target_id="",
+    ), backend=backend)
+    published = asyncio.Event()
+    updates = []
+
+    async def handle(update):
+        if update.adapter_execution_id:
+            updates.append(update)
+            published.set()
+
+    adapter.set_trade_update_handler(handle)
+    try:
+        await adapter.start()
+        manifest = adapter.manifest()
+        assert manifest.environment == "LIVE"
+        target = manifest.capabilities.native["executionTargets"]["CRYPTO_SPOT"]
+        result = await adapter.place_order_v2(order_payload(
+            executionTargetId=target, instrumentId="crypto-spot:BTC-USDC:OKX", quantityDecimal="0.01234567",
+        ))
+        assert result["identity"]["executionTargetId"] == target
+        assert backend.create_order.await_args.args[3] == "0.01234567"
+        assert backend.create_order.await_args.args[5]["tradeQuoteCcy"] == "USDC"
+
+        trade = {
+            "id": "part-1", "order": result["identity"]["brokerOrderId"], "symbol": symbol,
+            "side": "buy", "timestamp": ORDER["timestamp"], "price": 10000.1, "amount": 0.00617283,
+            "info": {"instId": "BTC-USD", "tradeQuoteCcy": "USDC", "fillSz": "0.00617283",
+                     "fillPx": "10000.1", "fee": "-0.00000123", "feeCcy": "BTC"},
+        }
+        backend.execution_updates.put_nowait([
+            {**trade, "id": "other-currency", "info": {**trade["info"], "tradeQuoteCcy": "USD"}},
+            trade,
+        ])
+        await asyncio.wait_for(published.wait(), 1)
+        assert [update.adapter_execution_id for update in updates] == ["part-1"]
+        assert updates[0].status is None
+        assert updates[0].adapter_metadata["native"]["fillQuantityDecimal"] == "0.00617283"
+        assert updates[0].adapter_metadata["native"]["fee"] == {"amount": "0.00000123", "currency": "BTC"}
+    finally:
+        await adapter.close()
 
 
 @pytest.mark.asyncio

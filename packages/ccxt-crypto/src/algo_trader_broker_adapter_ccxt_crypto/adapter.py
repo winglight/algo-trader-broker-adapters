@@ -44,6 +44,7 @@ from .mapping import (
     account_summary,
     legacy_fill_update,
     legacy_positions,
+    native_spot_balances,
     legacy_trade_update,
     order_status,
     order_update,
@@ -54,6 +55,7 @@ from .private_state import SpotPrivateState
 from .settings import CCXTCryptoSettings
 
 _SYMBOL_BY_INSTRUMENT = {
+    "crypto-spot:BTC-USDC:OKX": "BTC/USDC",
     "crypto-spot:BTC-USDT:OKX": "BTC/USDT",
     "crypto-spot:ETH-USDT:OKX": "ETH/USDT",
 }
@@ -66,10 +68,12 @@ _PUBLIC_TICKER_MAX_AGE_MS = 120_000
 _PUBLIC_TRADE_MAX_AGE_MS = 120_000
 _PUBLIC_TRADE_DEDUP_WINDOW = 4_096
 _HISTORICAL_PAGE_SIZE = 100
+_BAR_TIMEFRAMES = {"1 min": "1m", "5 mins": "5m", "1 hour": "1h", "6 hours": "6h", "1 day": "1d"}
 _HISTORICAL_INTERVAL_MS = {
     "1m": 60_000,
     "5m": 300_000,
     "1h": 3_600_000,
+    "6h": 21_600_000,
     "1d": 86_400_000,
 }
 
@@ -130,8 +134,8 @@ class CCXTCryptoAdapter:
             self._perpetual = PerpetualContext(
                 {
                     "exchange_id": "okx",
-                    "sandbox": True,
-                    "live": False,
+                    "sandbox": self._settings.sandbox,
+                    "live": self._settings.live,
                     "api_key": self._settings.api_key,
                     "secret": self._settings.secret,
                     "passphrase": self._settings.passphrase,
@@ -185,10 +189,10 @@ class CCXTCryptoAdapter:
     def manifest(self) -> BrokerAdapterManifest:
         return BrokerAdapterManifest(
             adapter_id=self.adapter_id,
-            display_name="OKX Demo Spot + USDT Perpetual (CCXT)",
+            display_name="OKX Spot + Perpetual (CCXT)",
             adapter_version="0.1.0",
             protocol_version="1.0",
-            environment="PAPER",
+            environment="LIVE" if self._settings.live else "PAPER",
             entrypoint="algo_trader_broker_adapter_ccxt_crypto:create_adapter",
             capabilities=self.capabilities(),
         )
@@ -202,7 +206,7 @@ class CCXTCryptoAdapter:
                 ({"CRYPTO_SPOT", "CRYPTO_PERPETUAL"} if self._perpetual is not None else {"CRYPTO_SPOT"})},
             default_time_in_force="GTC",
             adapter_name=self.adapter_id,
-            environment="PAPER",
+            environment="LIVE" if self._settings.live else "PAPER",
             asset_classes=(
                 {"CRYPTO_SPOT", "CRYPTO_PERPETUAL"}
                 if self._perpetual is not None
@@ -244,9 +248,9 @@ class CCXTCryptoAdapter:
             },
             native={
                 "exchangeId": "okx",
-                "paperOnly": True,
-                "sandboxRequired": True,
-                "simulatedTradingHeaderRequired": True,
+                "paperOnly": self._settings.sandbox,
+                "sandboxRequired": self._settings.sandbox,
+                "simulatedTradingHeaderRequired": self._settings.sandbox,
                 "executionTargetId": self._settings.execution_target_id,
                 "marketDataTargetId": self._settings.market_data_target_id,
                 "executionTargets": {
@@ -286,8 +290,8 @@ class CCXTCryptoAdapter:
                 "perpetualPolicy": {
                     "positionMode": "ONE_WAY",
                     "marginMode": "ISOLATED",
-                    "fixedLeverage": "2",
-                    "fundingLedgerCoverage": "unavailable",
+                    "fixedLeverage": str(self._settings.perpetual_fixed_leverage),
+                    "fundingLedgerCoverage": self._perpetual.funding_ledger_coverage(),
                 }
                 if self._perpetual is not None
                 else None,
@@ -352,7 +356,7 @@ class CCXTCryptoAdapter:
                     "adapter_id": self.adapter_id,
                     "state": self._state,
                     "generation": self._generation,
-                    "sandbox": True,
+                    "sandbox": self._settings.sandbox,
                     **self._spot_target_identity(),
                 },
             )
@@ -425,7 +429,7 @@ class CCXTCryptoAdapter:
             state=self._state,
             connected_since=self._connected_since,
             reconnect_reason=self._reconnect_reason,
-            host="OKX Demo" if self._connected else None,
+            host=("OKX Production" if self._settings.live else "OKX Demo") if self._connected else None,
         )
 
     def connection_diagnostics(self) -> dict[str, Any]:
@@ -442,8 +446,8 @@ class CCXTCryptoAdapter:
             "metadataApprovalRequired": self._metadata_approval_required,
             "feePolicy": self._fee_policy.as_dict(),
             "reportedFeeTiers": self._reported_fee_tiers,
-            "sandbox": True,
-            "live": False,
+            "sandbox": self._settings.sandbox,
+            "live": self._settings.live,
             "contexts": {
                 "CRYPTO_SPOT": {
                     "executionTargetId": self._settings.execution_target_id,
@@ -548,6 +552,29 @@ class CCXTCryptoAdapter:
             for rule in self._rules.values()
         ]
 
+    async def strategy_market_state_v1(
+        self, execution_target_id: str, instrument: str
+    ) -> dict[str, Any]:
+        if execution_target_id == self._settings.perpetual_execution_target_id and self._perpetual is not None:
+            return await self._perpetual.strategy_market_state_v1(instrument)
+        await self.ensure_connected()
+        if (execution_target_id != self._settings.execution_target_id or self._state != "trading_ready"
+                or not self._private_state.balance_ready):
+            raise BrokerConnectionError("OKX Spot private state is unavailable")
+        symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
+        if symbol not in self._rules:
+            raise BrokerConnectionError("OKX Spot instrument is unavailable")
+        base, quote = symbol.split("/")
+        rows = native_spot_balances(self._private_state.balance(), account_id=self._spot_account_id())
+        balances = {item.tag: item.value for item in rows}
+        return {
+            "accountId": self._spot_account_id(),
+            "executionTargetId": execution_target_id,
+            "positionDecimal": balances.get(f"CashBalance{base}", "0"),
+            "availableBaseDecimal": balances.get(f"AvailableFunds{base}", "0"),
+            "availableQuoteDecimal": balances.get(f"AvailableFunds{quote}", "0"),
+        }
+
     async def place_order_v2(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         target = str(_field(payload, "executionTargetId", "execution_target_id") or "")
         if target == self._settings.perpetual_execution_target_id:
@@ -616,6 +643,8 @@ class CCXTCryptoAdapter:
         full_client_id = str(_field(payload, "clientOrderId", "client_order_id") or "")
         native_client_id = native_client_order_id(full_client_id)
         params: dict[str, Any] = {"tdMode": "cash", "clOrdId": native_client_id}
+        if symbol == "BTC/USDC":
+            params["tradeQuoteCcy"] = "USDC"
         if order_type == "MARKET":
             params["tgtCcy"] = "base_ccy"
         command_id = str(_field(payload, "commandId", "command_id") or "")
@@ -636,13 +665,19 @@ class CCXTCryptoAdapter:
                     operation="place_order", client_order_id=full_client_id
                 ) from None
             raise order_error(
-                "OKX Demo rejected the order request",
+                "OKX rejected the order request",
                 code="provider_order_error",
                 details={"error_type": type(exc).__name__},
             ) from exc
         reported_symbol = order.get("symbol")
         if reported_symbol not in {None, symbol}:
             raise self._unknown_order_outcome(operation="place_order_identity", client_order_id=full_client_id)
+        info = order.get("info") or {}
+        if symbol == "BTC/USDC" and (
+            info.get("instId") not in (None, "", rule.native_instrument_id)
+            or info.get("tradeQuoteCcy") not in (None, "", "USDC")
+        ):
+            raise self._unknown_order_outcome(operation="place_order_currency", client_order_id=full_client_id)
         order = {**order, "symbol": symbol}
         result = order_update(
             order,
@@ -689,7 +724,7 @@ class CCXTCryptoAdapter:
             if self._mutation_outcome_is_unknown(exc):
                 raise self._unknown_order_outcome(operation="cancel_order", client_order_id=order_id) from None
             raise order_error(
-                "OKX Demo rejected the cancel request",
+                "OKX rejected the cancel request",
                 code="provider_cancel_error",
                 details={"error_type": type(exc).__name__},
             ) from exc
@@ -805,7 +840,7 @@ class CCXTCryptoAdapter:
 
     def _unknown_order_outcome(self, *, operation: str, client_order_id: str) -> BrokerOrderError:
         LOGGER.error(
-            "OKX Demo order outcome is unknown",
+            "OKX order outcome is unknown",
             extra={
                 "event": "broker.crypto.order_unknown",
                 "broker.adapter_id": self.adapter_id,
@@ -915,7 +950,7 @@ class CCXTCryptoAdapter:
                 for order in orders:
                     if generation != self._generation:
                         return
-                    if self._private_state.accept_order(order) and self._trade_update_handler is not None:
+                    if self._spot_callback_matches_market(order) and self._private_state.accept_order(order) and self._trade_update_handler is not None:
                         await self._trade_update_handler(legacy_trade_update(
                             order, execution_target_id=self._settings.execution_target_id))
         except Exception as exc:
@@ -933,11 +968,11 @@ class CCXTCryptoAdapter:
                 self._mark_private_stream_ready("balance")
                 self._private_ready.set()
                 if self._account_update_handler is not None:
-                    await self._account_update_handler(await self._account_summary_items(account_id="okx-demo"))
+                    await self._account_update_handler(await self._account_summary_items(account_id=self._spot_account_id()))
                 if generation != self._generation:
                     return
                 if self._position_update_handler is not None:
-                    await self._position_update_handler(legacy_positions(self._private_state.balance(), account_id="okx-demo"))
+                    await self._position_update_handler(self._spot_positions())
         except Exception as exc:
             await self._stream_failed("balance", exc, generation)
 
@@ -951,11 +986,22 @@ class CCXTCryptoAdapter:
                 for trade in trades:
                     if generation != self._generation:
                         return
-                    if self._private_state.accept_execution(trade) and self._trade_update_handler is not None:
+                    if self._spot_callback_matches_market(trade) and self._private_state.accept_execution(trade) and self._trade_update_handler is not None:
                         await self._trade_update_handler(legacy_fill_update(
                             trade, execution_target_id=self._settings.execution_target_id))
         except Exception as exc:
             await self._stream_failed("trades", exc, generation)
+
+    def _spot_callback_matches_market(self, event: Mapping[str, Any]) -> bool:
+        if event.get("symbol") != "BTC/USDC":
+            return True
+        info = event.get("info") or {}
+        rule = self._rules.get("BTC/USDC")
+        if rule is None or info.get("instId") != rule.native_instrument_id:
+            return False
+        if rule.native_instrument_id == "BTC-USD":
+            return info.get("tradeQuoteCcy") == "USDC"
+        return info.get("tradeQuoteCcy") in (None, "", "USDC")
 
     async def _stream_failed(self, stream: str, exc: Exception, generation: int) -> None:
         if generation != self._generation:
@@ -1002,6 +1048,8 @@ class CCXTCryptoAdapter:
                 delay = min(30.0, delay * 2)
 
     async def _account_summary_items(self, *, account_id: str) -> list[AccountSummaryItem]:
+        if self._settings.live or "BTC/USDC" in self._settings.allowed_symbols:
+            return native_spot_balances(self._private_state.balance(), account_id=account_id)
         if any(
             symbol.split("/", 1)[0] not in self._prices_in_usdt
             for symbol in self._settings.allowed_symbols
@@ -1033,7 +1081,7 @@ class CCXTCryptoAdapter:
         await self.ensure_connected()
         if self._perpetual is not None and account == self._settings.perpetual_account_id:
             return await self._perpetual.get_account_summary(account)
-        spot = await self._account_summary_items(account_id=account or "okx-demo")
+        spot = await self._account_summary_items(account_id=account or self._spot_account_id())
         if self._perpetual is None or account is not None:
             return spot
         return [*spot, *await self._perpetual.get_account_summary()]
@@ -1049,10 +1097,19 @@ class CCXTCryptoAdapter:
 
     async def get_positions(self) -> list[PositionItem]:
         await self.ensure_connected()
-        spot = legacy_positions(self._private_state.balance(), account_id="okx-demo")
+        spot = self._spot_positions()
         if self._perpetual is None:
             return spot
         return [*spot, *await self._perpetual.get_positions()]
+
+    def _spot_account_id(self) -> str:
+        return self._settings.execution_target_id if self._settings.live else "okx-demo"
+
+    def _spot_positions(self) -> list[PositionItem]:
+        return legacy_positions(
+            self._private_state.balance(), account_id=self._spot_account_id(),
+            symbols=self._settings.allowed_symbols,
+        )
 
     async def place_stock_order(self, request: StockOrderRequest) -> OrderResult:
         raise unsupported("stock orders; use the broker V2 crypto order endpoint")
@@ -1081,6 +1138,23 @@ class CCXTCryptoAdapter:
         if self._perpetual is None:
             return spot
         return [*spot, *await self._perpetual.request_open_orders()]
+
+    async def read_strategy_order(self, target: str, instrument: str, client_order_id: str) -> list[TradeUpdate]:
+        if self._perpetual is not None and target == self._settings.perpetual_execution_target_id:
+            return await self._perpetual.read_strategy_order(instrument, client_order_id)
+        await self.ensure_connected()
+        symbol = _SYMBOL_BY_INSTRUMENT.get(instrument)
+        rule = self._rules.get(symbol)
+        if target != self._settings.execution_target_id or rule is None:
+            raise BrokerConnectionError("The retained OKX spot instrument is unavailable")
+        order, trades = await self._client.read_order_snapshot(symbol, rule.native_instrument_id, client_order_id)
+        order = {**order, "symbol": symbol, "clientOrderId": client_order_id}
+        trades = [{**trade, "symbol": symbol} for trade in trades]
+        if not self._spot_callback_matches_market(order) or any(not self._spot_callback_matches_market(trade) for trade in trades):
+            raise BrokerConnectionError("The retained OKX spot settlement currency was not observed")
+        return [legacy_trade_update(order, execution_target_id=target), *(
+            legacy_fill_update(trade, execution_target_id=target) for trade in trades
+        )]
 
     async def request_executions(self, since: datetime | str | None = None) -> list[TradeUpdate]:
         await self.ensure_connected()
@@ -1129,7 +1203,7 @@ class CCXTCryptoAdapter:
                 "symbol": symbol,
                 "secType": "CRYPTO_PERPETUAL",
                 "exchange": "OKX",
-                "currency": "USDT",
+                "currency": metadata.get("settlementCurrency"),
                 "localSymbol": metadata.get("nativeInstrumentId"),
                 "instrumentId": metadata.get("instrumentId"),
                 "minTick": metadata.get("tickSize"),
@@ -1143,7 +1217,7 @@ class CCXTCryptoAdapter:
             "symbol": symbol,
             "secType": "CRYPTO_SPOT",
             "exchange": "OKX",
-            "currency": "USDT",
+            "currency": symbol.split("/", 1)[1],
             "localSymbol": rule.native_instrument_id,
             "instrumentId": rule.instrument_id,
             "minTick": canonical(rule.tick_size),
@@ -1206,7 +1280,7 @@ class CCXTCryptoAdapter:
         if symbol not in self._settings.allowed_symbols and not is_perpetual:
             raise unsupported("non-allowlisted instruments")
         historical_client = self._perpetual if is_perpetual else self._client
-        timeframe = {"1 min": "1m", "5 mins": "5m", "1 hour": "1h", "1 day": "1d"}.get(bar_size)
+        timeframe = _BAR_TIMEFRAMES.get(bar_size)
         if timeframe is None:
             raise unsupported(f"bar size {bar_size}")
         end_at = _historical_end(end_datetime)
@@ -1236,7 +1310,10 @@ class CCXTCryptoAdapter:
                 except (TypeError, ValueError):
                     continue
                 page_timestamps.append(timestamp_ms)
-                if start_ms <= timestamp_ms <= end_ms:
+                if start_ms <= timestamp_ms <= end_ms and not (len(row) > 6 and row[6] is False):
+                    previous = rows_by_timestamp.get(timestamp_ms)
+                    if previous is not None and previous != row:
+                        raise BrokerConnectionError("OKX returned conflicting confirmed candles")
                     rows_by_timestamp[timestamp_ms] = list(row)
             if not page_timestamps:
                 break
@@ -1263,16 +1340,24 @@ class CCXTCryptoAdapter:
     ) -> AsyncIterator[HistoricalBar]:
         await self.ensure_connected()
         symbol = str(contract.get("symbol") or "").upper()
-        timeframe = {"1 min": "1m", "5 mins": "5m", "1 hour": "1h", "1 day": "1d"}.get(bar_size)
-        if symbol not in self._settings.allowed_symbols or timeframe is None:
+        timeframe = _BAR_TIMEFRAMES.get(bar_size)
+        source = (self._perpetual if symbol in self._settings.perpetual_allowed_symbols else None)
+        if timeframe is None or (symbol not in self._settings.allowed_symbols and source is None):
             raise unsupported("requested historical bar stream")
+        source = source or self._client
 
         async def iterator() -> AsyncIterator[HistoricalBar]:
+            last_confirmed = None
             while True:
-                rows = await self._client.watch_ohlcv(symbol, timeframe)
-                if rows:
+                rows = await source.watch_ohlcv(symbol, timeframe)
+                for row in rows:
+                    bar = self._bar(row)
+                    if last_confirmed is not None and bar.time <= last_confirmed:
+                        continue
+                    if bar.is_closed is True:
+                        last_confirmed = bar.time
                     self._mark_public_stream_ready("bar", symbol)
-                    yield self._bar(rows[-1])
+                    yield bar
 
         return iterator()
 
@@ -1281,13 +1366,14 @@ class CCXTCryptoAdapter:
     ) -> AsyncIterator[RealTimePrice]:
         await self.ensure_connected()
         symbol = str(contract.get("symbol") or "").upper()
-        if symbol not in self._settings.allowed_symbols:
+        perpetual = self._perpetual if symbol in self._settings.perpetual_allowed_symbols else None
+        if symbol not in self._settings.allowed_symbols and perpetual is None:
             raise unsupported("non-allowlisted instruments")
 
         async def iterator() -> AsyncIterator[RealTimePrice]:
             last_key: tuple[Any, ...] | None = None
             while True:
-                ticker = await self._client.watch_ticker(symbol)
+                ticker = await (perpetual or self._client).watch_ticker(symbol)
                 raw_timestamp = ticker.get("timestamp")
                 if raw_timestamp in (None, ""):
                     continue
@@ -1308,7 +1394,8 @@ class CCXTCryptoAdapter:
                 if key == last_key:
                     continue
                 last_key = key
-                self._update_valuation_price(symbol, ticker)
+                if perpetual is None:
+                    self._update_valuation_price(symbol, ticker)
                 self._mark_public_stream_ready("ticker", symbol)
                 yield RealTimePrice(
                     symbol=symbol,
@@ -1430,4 +1517,5 @@ class CCXTCryptoAdapter:
             volume=float(row[5]),
             wap=None,
             count=None,
+            is_closed=row[6] if len(row) > 6 and isinstance(row[6], bool) else None,
         )

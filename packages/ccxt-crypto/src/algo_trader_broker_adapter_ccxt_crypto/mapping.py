@@ -311,22 +311,46 @@ def account_summary(
     return result
 
 
-def legacy_positions(balance: Mapping[str, Any], *, account_id: str) -> list[PositionItem]:
+def legacy_positions(
+    balance: Mapping[str, Any], *, account_id: str,
+    symbols: tuple[str, ...] = ("BTC/USDT", "ETH/USDT"),
+) -> list[PositionItem]:
     totals = {currency: decimal(item.get("cashBal")) for currency, item in _currency_records(balance)}
+    primary_symbols: dict[str, str] = {}
+    for symbol in symbols:
+        base, _ = symbol.split("/", 1)
+        primary_symbols.setdefault(base, symbol)
     return [
         PositionItem(
             account=account_id,
             contract_id=None,
-            symbol=f"{currency}/USDT",
+            symbol=symbol,
             sec_type="CRYPTO_SPOT",
             exchange="OKX",
-            currency="USDT",
+            currency=symbol.split("/", 1)[1],
             position=float(totals.get(currency, Decimal(0))),
             avg_cost=0.0,
-            local_symbol=f"{currency}-USDT",
+            local_symbol=symbol.replace("/", "-"),
         )
-        for currency in ("BTC", "ETH")
+        for currency, symbol in primary_symbols.items()
     ]
+
+
+def native_spot_balances(balance: Mapping[str, Any], *, account_id: str) -> list[AccountSummaryItem]:
+    """Publish real currency balances without assigning an assumed stablecoin FX rate."""
+    result = [AccountSummaryItem(account_id, "AssetClass", "CRYPTO_SPOT", "")]
+    native_rows = (balance.get("info") or {}).get("data") or []
+    details = native_rows[0].get("details") or [] if native_rows else []
+    for item in details:
+        currency = item["ccy"]
+        for tag, field in ((f"CashBalance{currency}", "cashBal"),
+                           (f"AvailableFunds{currency}", "availBal")):
+            if item.get(field) not in ("", None):
+                result.append(AccountSummaryItem(account_id, tag, canonical(decimal(item[field])), currency))
+    if details and all(item.get("eqUsd") not in ("", None) for item in details):
+        total = sum(decimal(item["eqUsd"]) for item in details)
+        result.append(AccountSummaryItem(account_id, "NetLiquidation", canonical(total), "USD"))
+    return result
 
 
 def legacy_trade_update(
@@ -370,10 +394,13 @@ def legacy_fill_update(
     execution_id = str(trade.get("id") or info.get("tradeId") or "").strip() or None
     symbol = str(trade.get("symbol") or info.get("instId") or "").replace("-", "/").upper()
     base_currency, _, quote_currency = symbol.partition("/")
-    fill_price = decimal(trade.get("price") or info.get("fillPx"))
-    native_fee = abs(decimal(fee.get("cost") if fee else info.get("fee")))
+    native_fill_price = info.get("fillPx")
+    native_fill_size = info.get("fillSz")
+    fill_price = decimal(native_fill_price or trade.get("price"))
+    fill_quantity = decimal(native_fill_size or trade.get("amount"))
+    native_fee = abs(decimal(info.get("fee") or fee.get("cost")))
     native_fee_currency = str(
-        fee.get("currency") if fee else info.get("feeCcy") or quote_currency or "USDT"
+        info.get("feeCcy") or fee.get("currency") or quote_currency or "USDT"
     ).upper()
     # OKX Spot charges buys in the acquired base asset and sells in the quote
     # asset.  Orders reports a single commission number, so normalise the base
@@ -391,7 +418,7 @@ def legacy_fill_update(
         adapter_execution_id=execution_id,
         status=None,
         last_fill_price=float(fill_price),
-        last_fill_quantity=float(decimal(trade.get("amount") or info.get("fillSz"))),
+        last_fill_quantity=float(fill_quantity),
         commission=float(commission),
         event_time=datetime.fromisoformat(
             timestamp(trade.get("timestamp") or info.get("fillTime"))
@@ -414,6 +441,8 @@ def legacy_fill_update(
                     "amount": canonical(native_fee),
                     "currency": native_fee_currency,
                 },
+                **({"fillPriceDecimal": canonical(fill_price), "fillQuantityDecimal": canonical(fill_quantity)}
+                   if native_fill_price and native_fill_size else {}),
             },
             "diagnostics": {},
             "extensions": {

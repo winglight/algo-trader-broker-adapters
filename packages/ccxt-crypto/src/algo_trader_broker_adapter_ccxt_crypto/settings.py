@@ -1,4 +1,4 @@
-"""Strict settings for the OKX Demo-only CCXT adapter."""
+"""Validated settings for an OKX Demo or production connection."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from algo_trader_broker_sdk import BrokerContractError
+from algo_trader_broker_adapter_ccxt_crypto_perpetual.connection_mode import okx_target_ids
+from algo_trader_broker_adapter_ccxt_crypto_perpetual.quantizer import NATIVE_SWAPS
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 _DEFAULT_SYMBOLS = ("BTC/USDT", "ETH/USDT")
+_SPOT_SYMBOLS = frozenset((*_DEFAULT_SYMBOLS, "BTC/USDC"))
 _DEFAULT_PERPETUAL_SYMBOLS = ("BTC/USDT:USDT", "ETH/USDT:USDT")
 
 
@@ -67,6 +70,8 @@ def _secret(settings: Mapping[str, Any], key: str) -> str:
 @dataclass(frozen=True, slots=True)
 class CCXTCryptoSettings:
     api_key: str
+    sandbox: bool
+    live: bool
     secret: str
     passphrase: str
     allowed_symbols: tuple[str, ...]
@@ -90,22 +95,21 @@ class CCXTCryptoSettings:
         exchange_id = str(settings.get("exchange_id") or "okx").strip().lower()
         if exchange_id != "okx":
             raise BrokerContractError(
-                "CCXT Crypto Paper Phase 4 supports only OKX Demo Trading",
+                "The CCXT crypto adapter supports only OKX",
                 details={"setting": "exchange_id"},
             )
-        if not _bool(settings, "sandbox", True):
-            raise BrokerContractError("sandbox must remain true for OKX Demo")
-        if _bool(settings, "live", False):
-            raise BrokerContractError("live must remain false for OKX Demo")
-
+        sandbox = _bool(settings, "sandbox", True)
+        live = _bool(settings, "live", False)
+        if sandbox == live:
+            raise BrokerContractError("OKX requires sandbox=true for Demo or live=true for production")
         raw_symbols = settings.get("allowed_symbols", _DEFAULT_SYMBOLS)
         if isinstance(raw_symbols, str):
             symbols = tuple(item.strip().upper() for item in raw_symbols.split(",") if item.strip())
         else:
             symbols = tuple(str(item).strip().upper() for item in raw_symbols if str(item).strip())
-        if not symbols or set(symbols) - set(_DEFAULT_SYMBOLS):
+        if not symbols or set(symbols) - _SPOT_SYMBOLS:
             raise BrokerContractError(
-                "allowed_symbols must be a non-empty subset of BTC/USDT and ETH/USDT",
+                "allowed_symbols must contain supported OKX spot products",
                 details={"setting": "allowed_symbols"},
             )
 
@@ -114,20 +118,22 @@ class CCXTCryptoSettings:
         passphrase = _secret(settings, "passphrase")
         if not all((api_key, secret, passphrase)):
             raise BrokerContractError(
-                "OKX Demo requires api_key, secret, and passphrase",
+                "OKX requires api_key, secret, and passphrase",
                 details={"configured": False},
             )
 
+        execution, market_data = okx_target_ids("spot", sandbox=sandbox, api_key=api_key)
+        perpetual_execution, perpetual_market_data = okx_target_ids("perpetual", sandbox=sandbox, api_key=api_key)
         execution_target_id = str(
-            settings.get("execution_target_id") or "okx-spot-demo-paper-1"
+            settings.get("execution_target_id") or execution
         ).strip()
         market_data_target_id = str(
-            settings.get("market_data_target_id") or "okx-spot-demo-market-1"
+            settings.get("market_data_target_id") or market_data
         ).strip()
-        if execution_target_id != "okx-spot-demo-paper-1":
-            raise BrokerContractError("execution_target_id does not match Phase 4 design")
-        if market_data_target_id != "okx-spot-demo-market-1":
-            raise BrokerContractError("market_data_target_id does not match Phase 4 design")
+        if execution_target_id != execution:
+            raise BrokerContractError("execution_target_id does not match this OKX connection")
+        if market_data_target_id != market_data:
+            raise BrokerContractError("market_data_target_id does not match this OKX connection")
 
         perpetual_enabled = _bool(settings, "perpetual_enabled", False)
         raw_perpetual_symbols = settings.get(
@@ -147,22 +153,22 @@ class CCXTCryptoSettings:
             )
         if perpetual_enabled and (
             not perpetual_symbols
-            or set(perpetual_symbols) - set(_DEFAULT_PERPETUAL_SYMBOLS)
+            or set(perpetual_symbols) - set(NATIVE_SWAPS)
         ):
             raise BrokerContractError(
                 "perpetual_allowed_symbols is outside the Phase 5 allowlist"
             )
         perpetual_execution_target_id = str(
             settings.get("perpetual_execution_target_id")
-            or "okx-perpetual-demo-paper-1"
+            or perpetual_execution
         ).strip()
         perpetual_market_data_target_id = str(
             settings.get("perpetual_market_data_target_id")
-            or "okx-perpetual-demo-market-1"
+            or perpetual_market_data
         ).strip()
         if perpetual_enabled and (
-            perpetual_execution_target_id != "okx-perpetual-demo-paper-1"
-            or perpetual_market_data_target_id != "okx-perpetual-demo-market-1"
+            perpetual_execution_target_id != perpetual_execution
+            or perpetual_market_data_target_id != perpetual_market_data
         ):
             raise BrokerContractError(
                 "perpetual target IDs do not match the Phase 5 design"
@@ -185,13 +191,15 @@ class CCXTCryptoSettings:
         ).strip().upper() != "ISOLATED":
             raise BrokerContractError("perpetual_margin_mode must remain ISOLATED")
         perpetual_fixed_leverage = _int(
-            settings, "perpetual_fixed_leverage", 2, 1, 2
+            settings, "perpetual_fixed_leverage", 2, 1, 125 if live else 2
         )
-        if perpetual_enabled and perpetual_fixed_leverage != 2:
-            raise BrokerContractError("perpetual_fixed_leverage must equal 2")
+        if perpetual_enabled and sandbox and perpetual_fixed_leverage != 2:
+            raise BrokerContractError("The existing OKX Demo profile uses fixed 2x leverage")
 
         return cls(
             api_key=api_key,
+            sandbox=sandbox,
+            live=live,
             secret=secret,
             passphrase=passphrase,
             allowed_symbols=symbols,
@@ -216,7 +224,7 @@ class CCXTCryptoSettings:
             perpetual_execution_target_id=perpetual_execution_target_id,
             perpetual_market_data_target_id=perpetual_market_data_target_id,
             perpetual_account_id=str(
-                settings.get("perpetual_account_id") or "okx-demo-perpetual"
+                settings.get("perpetual_account_id") or (perpetual_execution if live else "okx-demo-perpetual")
             ).strip(),
             perpetual_fixed_leverage=perpetual_fixed_leverage,
         )
@@ -228,8 +236,8 @@ class CCXTCryptoSettings:
             fingerprint = hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
         return {
             "exchange_id": "okx",
-            "sandbox": True,
-            "live": False,
+            "sandbox": self.sandbox,
+            "live": self.live,
             "credentials_configured": all((self.api_key, self.secret, self.passphrase)),
             "credential_fingerprint": fingerprint,
             "allowed_symbols": list(self.allowed_symbols),
