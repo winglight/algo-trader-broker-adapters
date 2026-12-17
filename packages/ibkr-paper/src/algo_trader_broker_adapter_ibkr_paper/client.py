@@ -2555,7 +2555,8 @@ class IBAsyncClient:
             # contracts return [None], not an empty list. Never pass that
             # sentinel to reqMktData (or another native contract consumer).
             if not qualified or qualified[0] is None:
-                raise IBMarketDataError("Contract qualification returned no results")
+                raise IBMarketDataError("Contract qualification returned no results",
+                                        details={"qualificationResult": "NO_UNIQUE_CONTRACT"})
             return qualified[0]
 
         try:

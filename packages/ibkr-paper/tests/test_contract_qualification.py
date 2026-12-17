@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from algo_trader_broker_sdk import BrokerError
+from algo_trader_broker_adapter_ibkr_paper.adapter import IBKRPaperAdapter
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.exceptions import IBMarketDataError
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
@@ -41,6 +43,18 @@ async def test_direct_qualification_rejects_null_input_before_native_call():
     with pytest.raises(IBMarketDataError, match="Contract must not be None"):
         await client.qualify_contract(None)
     ib.qualifyContractsAsync.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_contract_details_exposes_unresolved_native_identity_without_a_second_request():
+    client, ib = make_client([None])
+    ib.reqContractDetailsAsync = AsyncMock()
+    adapter = IBKRPaperAdapter({}, client=client)
+    with pytest.raises(BrokerError) as failure:
+        await adapter.request_contract_details({"symbol": "CSEX", "secType": "STK", "exchange": "SMART", "currency": "USD"})
+    assert failure.value.code == "broker_contract_qualification_unresolved"
+    ib.qualifyContractsAsync.assert_awaited_once()
+    ib.reqContractDetailsAsync.assert_not_awaited()
 
 
 @pytest.mark.asyncio

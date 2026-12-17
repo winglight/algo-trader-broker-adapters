@@ -25,6 +25,7 @@ from algo_trader_broker_sdk import (
     BrokerCapabilityError,
     BrokerConnectionError,
     BrokerContractError,
+    BrokerError,
     BrokerConnectionState,
     BrokerOrderError,
     DOMSnapshot,
@@ -629,6 +630,11 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
     async def request_contract_details(self, contract: Mapping[str, Any]) -> list[dict[str, Any]]:
         try:
             qualified = await self._qualify_contract_object(contract)
+        except BrokerError as exc:
+            if exc.details.get("qualificationResult") != "NO_UNIQUE_CONTRACT":
+                raise
+            raise BrokerError("IBKR did not qualify a unique contract for this request",
+                              code="broker_contract_qualification_unresolved") from exc
         except asyncio.TimeoutError:
             await self._raise_qualification_timeout(
                 reason="contract_details_qualification_timeout",
