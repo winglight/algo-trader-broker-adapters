@@ -722,10 +722,11 @@ class IBOptionReads:
         from .options_account import account_display
         return await account_display(self, request)
 
-    async def option_account_state(self, request, *, retain_lifecycle=None, resolve_contract=None, flex_state=None):
+    async def option_account_state(self, request, *, retain_lifecycle=None, resolve_contract=None, flex_state=None,
+                                   retain_diagnostic=None):
         from .options_account import account_state
         return await account_state(self, request, retain_evidence=retain_lifecycle,
-            resolve_contract=resolve_contract, flex_state=flex_state)
+            resolve_contract=resolve_contract, flex_state=flex_state, retain_diagnostic=retain_diagnostic)
 
     async def option_snapshot(self, request):
         from .options_frozen_quotes import FROZEN_FEED, read_frozen_snapshot

@@ -172,17 +172,31 @@ async def test_account_snapshot_keeps_current_inventory_without_downloading_hist
         ref=sha256(raw).hexdigest()
         archived[ref]=json.loads(raw)
         return ref
-    state = await options_account.account_state(adapter, bound.scope, retain_evidence=retain_raw)
+    diagnostics = []
+
+    async def retain_diagnostic(raw):
+        diagnostics.append(json.loads(raw))
+
+    state = await options_account.account_state(adapter, bound.scope, retain_evidence=retain_raw,
+        retain_diagnostic=retain_diagnostic)
     assert calls == (["bag-leg", "bag-leg"] if with_option_bag else []) + ["funds"]
     assert [(ref.broker_order_session_key,ref.broker_order_id) for ref in state.open_order_refs] == ([("IBKR_PERM_ID","19002")] if with_option_bag else [])
     assert "NATIVE_ORDER_PERM_ID_PENDING" not in state.quality_reasons
     assert (state.cash_available,state.option_buying_power) == ("9000","8000")
     raw = archived[state.source_checkpoint]
-    assert raw["orders"] == working and len(raw["orders"]["orders"]) == len(rows)
-    assert raw["orders"]["orders"][1] == future_stop, "A futures protective stop must remain intact, never canceled or relabeled"
+    assert raw["source"] == "IB_ACCOUNT_FACTS"
+    assert raw["orders"] == options_account.account_facts(working)
+    assert diagnostics[0]["source"] == "IB_ACCOUNT_SNAPSHOT"
+    assert diagnostics[0]["orders"] == working and len(raw["orders"]["orders"]) == len(rows)
+    assert diagnostics[0]["orders"]["orders"][1] == future_stop
     assert len(raw["open_order_asset_evidence_refs"]) == (2 if with_option_bag else 0)
     assert not state.orders_complete
     assert not state.executions_complete and not state.lifecycle_complete and not state.fees_complete
     assert 'completed_orders' not in raw and 'executions' not in raw and not state.cash_executions
+    refreshed = await options_account.account_state(adapter, bound.scope, retain_evidence=retain_raw,
+        retain_diagnostic=retain_diagnostic)
+    assert refreshed.snapshot_id != state.snapshot_id
+    assert refreshed.source_checkpoint == state.source_checkpoint
+    assert diagnostics[1]["values"]["started_at"] != diagnostics[0]["values"]["started_at"]
     for method in vars(ib.client).values():
         method.assert_not_called()

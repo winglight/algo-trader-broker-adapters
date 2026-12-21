@@ -20,6 +20,26 @@ from .options_account_native import account_values, held_positions, raw_bytes, r
 from .options_reads import contract_from_details, native_decimal, now_wire
 
 
+_CAPTURE_FIELDS = frozenset({
+    "started_at", "completed_at", "ready_at", "received_at", "retrieved_at",
+    "qualified_at", "request_id", "native_connected_at",
+})
+_ACCOUNT_VALUE_TAGS = frozenset({
+    "Currency", "AccountReady", "accountReady", "NetLiquidation", "TotalCashValue",
+    "AvailableFunds", "BuyingPower", "ExcessLiquidity", "FullAvailableFunds",
+    "InitMarginReq", "MaintMarginReq",
+})
+
+
+def account_facts(value):
+    """Project broker facts without local capture IDs or receipt clocks."""
+    if isinstance(value, dict):
+        return {key: account_facts(item) for key, item in value.items() if key not in _CAPTURE_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return [account_facts(item) for item in value]
+    return value
+
+
 def signed_decimal(value):
     try:
         number = Decimal(str(value))
@@ -216,12 +236,13 @@ async def account_display(adapter, request):
     return await adapter._option_read(request, read)
 
 
-async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None):
+async def account_state(adapter, request, *, retain_evidence=None, resolve_contract=None, flex_state=None,
+                        retain_diagnostic=None):
     async def capture(ib, bound):
         # The Runner and Orders callback ledgers own executions and fees.
         # A fresh balance or inventory read must not download trade history.
         async def retain(value):
-            raw = raw_bytes(value)
+            raw = raw_bytes(account_facts(value))
             digest = sha256(raw).hexdigest()
             if retain_evidence is not None:
                 check(await retain_evidence(raw) == digest, "Account evidence archive changed native hash")
@@ -233,7 +254,6 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             from .options_account_orders import option_working_orders
             option_orders, order_reasons, order_asset_refs = await option_working_orders(
                 adapter, ib, bound, working, retain=retain)
-            await retain(working)
             values = await account_values(ib, bound.native_account_ref, timeout=adapter._qualification_timeout)
             inventory = held_positions(ib, bound.native_account_ref)
         read_money, raw_bp, not_ready = money_values(values)
@@ -316,13 +336,23 @@ async def account_state(adapter, request, *, retain_evidence=None, resolve_contr
             stock_reasons.append('POSITION_SUBSCRIPTION_UNREADY')
         stock_inventory = make_stock_inventory(inventory['source'],tuple(stocks),not stock_reasons,
             tuple(sorted(set(stock_reasons))),inventory['completed_at'],inventory['completed_at'],stock_ref)
-        checkpoint = await retain(dict(source="IB_ACCOUNT_SNAPSHOT", values=values, positions=inventory, orders=working,
-                                      native_scope=raw_value(bound.scope),
-                                      native_client_id=getattr(getattr(ib, 'client', None), 'clientId', None),
-                                      native_connected_at=raw_value(getattr(adapter, '_option_connection', None)),
-                                      open_order_asset_evidence_refs=order_asset_refs,
-                                      cost_evidence_refs=cost_refs,
-                                      lifecycle_refs=[], lifecycle_unresolved=[]))
+        capture = dict(source="IB_ACCOUNT_SNAPSHOT", values=values, positions=inventory, orders=working,
+                       native_scope=raw_value(bound.scope),
+                       native_client_id=getattr(getattr(ib, 'client', None), 'clientId', None),
+                       native_connected_at=raw_value(getattr(adapter, '_option_connection', None)),
+                       open_order_asset_evidence_refs=order_asset_refs, cost_evidence_refs=cost_refs,
+                       lifecycle_refs=[], lifecycle_unresolved=[])
+        if retain_diagnostic is not None:
+            await retain_diagnostic(raw_bytes(capture))
+        stable_values = {**values, "values": sorted(
+            (account_facts(row) for row in values["values"] if row["tag"] in _ACCOUNT_VALUE_TAGS),
+            key=lambda row: (row["tag"], row["currency"]),
+        )}
+        stable_inventory = {**inventory, "positions": sorted(
+            (account_facts(item) for item in inventory["positions"]), key=raw_bytes)}
+        checkpoint = await retain({**capture, "source": "IB_ACCOUNT_FACTS", "values": stable_values,
+            "positions": stable_inventory, "open_order_asset_evidence_refs": sorted(order_asset_refs),
+            "cost_evidence_refs": sorted(cost_refs)})
         return OptionAccountState(bound.scope, str(uuid4()), values["started_at"], now_wire(), "USD",
             read_money("NetLiquidation"), read_money("TotalCashValue"), read_money("AvailableFunds", required=False),
             raw_bp, "AVAILABLE_FUNDS" if any(item.name == "AvailableFunds" for item in raw_bp) else "UNKNOWN",
