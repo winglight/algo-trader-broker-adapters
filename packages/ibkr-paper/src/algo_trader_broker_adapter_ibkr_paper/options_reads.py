@@ -759,6 +759,12 @@ class IBOptionReads:
                 current_book = self._current_option_book(request, bound)
                 if current_book is not None:
                     return current_book
+                result = await read_snapshot(ib, request, contracts, timeout=self._qualification_timeout)
+                for quote in result.quotes:
+                    self._remember_option_book(bound, quote)
+                if result.complete and all(quote.quality == "EXECUTABLE" for quote in result.quotes):
+                    self._option_live_observed = (bound.scope, result.observed_at)
+                return result
             if open_interest_only:
                 return await read_snapshot(ib, request, contracts, timeout=1.35, open_interest_only=True)
             from .options_quote_references import with_references, start_reference_reads, cancel_reference_reads

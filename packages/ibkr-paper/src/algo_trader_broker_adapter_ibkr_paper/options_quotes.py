@@ -1,7 +1,7 @@
 """Bounded IB live snapshots with request-owned tickers and subscriptions."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
 
@@ -39,6 +39,8 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
     started = datetime.now(timezone.utc)
     greeks = GreekCapture(ib)
     loop = asyncio.get_running_loop()
+    protection = request.purpose == 'PROTECTION'
+    generic_ticks = '' if protection else '101' if open_interest_only else '100,101'
 
     async def wait_until(ready, deadline):
         while not ready():
@@ -76,7 +78,7 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             register_ticker(ib.wrapper, req_id, ticker, contract)
             subscriptions.append((req_id, ticker))
             greeks.register(req_id)
-            ib.client.reqMktData(req_id, contract, "101" if open_interest_only else "100,101", False, False, [])
+            ib.client.reqMktData(req_id, contract, generic_ticks, False, False, [])
         deadline = loop.time() + timeout
         bound_subscriptions = tuple(zip(request.bindings, subscriptions, strict=True))
         # IB may first deliver -1/NaN sides (including when changing to frozen
@@ -87,6 +89,21 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             return len(sides) == 2 and all(side[0] is not None for side in sides.values())
 
         def books_ready():
+            if protection:
+                now = datetime.now(timezone.utc)
+                clocks = []
+                for _, ticker in subscriptions:
+                    sides = ticks[id(ticker)]
+                    if ticker.marketDataType != 1 or not native_book(ticker):
+                        return False
+                    bid, bid_size, bid_at = sides["bid"]
+                    ask, ask_size, ask_at = sides["ask"]
+                    if None in (bid_size, ask_size) or not 0 <= Decimal(bid) <= Decimal(ask) or Decimal(ask) <= 0:
+                        return False
+                    clocks.extend((bid_at, ask_at))
+                return (max(clocks) <= now
+                        and now - min(clocks) < timedelta(milliseconds=request.max_age_ms)
+                        and max(clocks) - min(clocks) <= timedelta(milliseconds=request.max_leg_skew_ms))
             return all((request.purpose == 'RESEARCH' and binding.canonical_id in closed)
                        or (native_book(ticker)
                            and (request.purpose != 'ENTRY' or all(value is not None for value in
