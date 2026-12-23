@@ -510,3 +510,22 @@ async def test_trade_update_handler_uses_execution_id_and_refreshes_snapshots() 
     assert updates[0].adapter_execution_id == "execution-uuid"
     assert updates[0].status == "Filled"
     assert len([call for call in backend.calls if call[0] == "get_account"]) >= 2
+
+
+@pytest.mark.asyncio
+async def test_paper_inventory_without_a_trade_callback():
+    from unittest.mock import AsyncMock
+    adapter, backend = await connected()
+    backend.paper_inventory = AsyncMock(return_value=[
+        {**backend.positions[0], "asset_class":"us_equity", "qty":"-3"},
+        {"asset_class":"us_option", "symbol":"AAPL260116C00250000"}])
+    backend.paper_working = AsyncMock(return_value=[backend.order])
+    try:
+        assert await adapter.observed_stock_quantity("AAPL") == -3
+        assert await adapter.observed_stock_quantity("SPY") == 0
+        assert (await adapter.request_open_orders())[0].message["contract"]["symbol"] == "AAPL"
+        backend.paper_working.return_value = [backend.order]*500
+        with pytest.raises(Exception, match="incomplete"):
+            await adapter.request_open_orders()
+    finally:
+        await adapter.close()

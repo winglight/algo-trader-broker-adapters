@@ -504,10 +504,35 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
 
     async def get_positions(self) -> list[PositionItem]:
         await self.ensure_connected()
-        raise unsupported("complete_stock_positions")
+        reader = getattr(self._backend, "paper_inventory", None)
+        if not self._settings.paper or not callable(reader):
+            raise unsupported("complete_stock_positions")
+        account = text(value(await self._backend.get_account(), "id")).strip()
+        rows = await reader()
+        if not account or not isinstance(rows, list):
+            raise BrokerContractError("Paper inventory is incomplete")
+        result = []
+        for item in rows:
+            asset = text(value(item, "asset_class")).lower()
+            if asset in {"us_option", "crypto", "crypto_perp"}:
+                continue
+            symbol = text(value(item, "symbol")).strip().upper()
+            qty = Decimal(str(value(item, "qty")))
+            cost = Decimal(str(value(item, "avg_entry_price")))
+            if (asset != "us_equity" or not symbol or not qty.is_finite() or
+                    not cost.is_finite() or (qty and cost <= 0)):
+                raise BrokerContractError("Invalid paper stock position")
+            result.append(PositionItem(account=account, contract_id=None, symbol=symbol, sec_type="STK",
+                exchange=text(value(item, "exchange")), currency="USD", position=float(qty),
+                avg_cost=float(cost), local_symbol=symbol))
+        return result
 
     async def observed_stock_quantity(self, symbol: str) -> Decimal | None:
         await self.ensure_connected()
+        if self._settings.paper and callable(getattr(self._backend, "paper_inventory", None)):
+            positions = await self.get_positions()
+            return sum((Decimal(str(p.position)) for p in positions
+                        if p.symbol == symbol.strip().upper()), Decimal(0))
         return self._stock_callbacks.position_quantity(symbol.strip().upper())
 
     async def _validate_stock_order(self, request: StockOrderRequest) -> Any:
@@ -673,7 +698,26 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
 
     async def request_open_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()
-        return self._stock_callbacks.order_updates(terminal=False)
+        reader = getattr(self._backend, "paper_working", None)
+        if not self._settings.paper or not callable(reader):
+            return self._stock_callbacks.order_updates(terminal=False)
+        rows = await reader()
+        if not isinstance(rows, list) or len(rows) >= 500:
+            raise BrokerContractError("Paper working order snapshot is incomplete")
+        result = []
+        for row in rows:
+            asset = text(value(row, "asset_class")).lower()
+            if asset in {"us_option", "crypto", "crypto_perp"} or text(value(row,"order_class")).lower() == "mleg":
+                continue
+            symbol = text(value(row, "symbol")).strip().upper()
+            if asset != "us_equity" or not symbol or not value(row, "id"):
+                raise BrokerContractError("Unknown paper order identity")
+            event = map_trade_update(row)
+            event.message = {**event.message, "source":"paper_order_snapshot",
+                "contract":{"symbol":symbol, "secType":"STK"},
+                "order":{"action":text(value(row, "side")).upper(), "totalQuantity":event.remaining + event.filled}}
+            result.append(event)
+        return result
 
     async def request_completed_orders(self) -> list[TradeUpdate]:
         await self.ensure_connected()

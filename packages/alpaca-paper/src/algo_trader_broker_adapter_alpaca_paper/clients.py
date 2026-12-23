@@ -129,6 +129,17 @@ class AlpacaClients:
         self._load()
         return await self._call("get_account", self._trading.get_account)
 
+    async def paper_inventory(self):
+        self._load()
+        return await self._call("get_all_positions", self._trading.get_all_positions)
+
+    async def paper_working(self):
+        from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
+        self._load()
+        return await self._call("get_orders", self._trading.get_orders,
+                                filter=GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
+
     async def get_asset(self, symbol: str) -> Any:
         self._load()
         return await self._call("get_asset", self._trading.get_asset, symbol)
