@@ -507,8 +507,11 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
         reader = getattr(self._backend, "paper_inventory", None)
         if not self._settings.paper or not callable(reader):
             raise unsupported("complete_stock_positions")
-        account = text(value(await self._backend.get_account(), "id")).strip()
-        rows = await reader()
+        # Both reads belong to the same connected client. Do not spend the
+        # runner's bounded snapshot deadline on two serial network trips.
+        # Either failure invalidates the entire snapshot, including a flat one.
+        native, rows = await asyncio.gather(self._backend.get_account(), reader())
+        account = text(value(native, "id")).strip()
         if not account or not isinstance(rows, list):
             raise BrokerContractError("Paper inventory is incomplete")
         result = []

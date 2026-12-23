@@ -529,3 +529,32 @@ async def test_paper_inventory_without_a_trade_callback():
             await adapter.request_open_orders()
     finally:
         await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_paper_positions_read_concurrently_and_fail_closed():
+    from unittest.mock import AsyncMock
+    adapter, backend = await connected()
+    started = asyncio.Event()
+
+    async def account():
+        await started.wait()
+        return {"id": "paper"}
+
+    async def inventory():
+        started.set()
+        return []
+
+    backend.get_account = account
+    backend.paper_inventory = inventory
+    try:
+        assert await asyncio.wait_for(adapter.get_positions(), timeout=2) == []
+        backend.paper_inventory = AsyncMock(side_effect=TimeoutError("inventory unavailable"))
+        with pytest.raises(TimeoutError):
+            await adapter.get_positions()
+        backend.paper_inventory = inventory
+        backend.get_account = AsyncMock(side_effect=TimeoutError("account unavailable"))
+        with pytest.raises(TimeoutError):
+            await adapter.get_positions()
+    finally:
+        await adapter.close()
