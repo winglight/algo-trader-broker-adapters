@@ -20,7 +20,7 @@ def test_stop_modification_copies_native_fields_and_preserves_identity():
         existing = StopOrder("BUY", 2, 105, orderId=89, account="DU1", tif="GTC", permId=42,
                              parentId=13, ocaGroup="bracket-13", outsideRth=True, triggerMethod=4)
         trade = SimpleNamespace(order=existing, contract=contract, orderStatus=SimpleNamespace(status="PreSubmitted"))
-        ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=existing.clientId),
+        ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=41),
                              reqOpenOrdersAsync=AsyncMock())
         request = StopOrder("BUY", 3, 105.75, orderId=89, account="DU1")
         modified = await adapter._copy_working_stop(ib, contract, request)
@@ -30,6 +30,10 @@ def test_stop_modification_copies_native_fields_and_preserves_identity():
         assert (modified.tif, modified.ocaGroup, modified.outsideRth, modified.triggerMethod) == (
             "GTC", "bracket-13", True, 4,
         )
+        ib.openTrades = lambda: [trade, trade]
+        with pytest.raises(IBOrderError):
+            await adapter._copy_working_stop(ib, contract, request)
+        ib.openTrades = lambda: [trade]
         trade.orderStatus.status = "Filled"
         with pytest.raises(IBOrderError):
             await adapter._copy_working_stop(ib, contract, request)
@@ -82,7 +86,7 @@ async def test_entry_limit_amends_only_price_on_the_exact_working_order():
     existing = LimitOrder("BUY", 2, 100, orderId=89, account="DU1", tif="GTC", permId=42,
                           orderRef="copilot-entry", openClose="O", outsideRth=True)
     trade = SimpleNamespace(order=existing, contract=contract, orderStatus=SimpleNamespace(status="Submitted"))
-    ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=existing.clientId),
+    ib = SimpleNamespace(openTrades=lambda: [trade], wrapper=SimpleNamespace(clientId=41),
                          reqOpenOrdersAsync=AsyncMock())
     request = LimitOrder("BUY", 2, 99.75, orderId=89, account="DU1", orderRef="copilot-entry", openClose="O")
     native, amended = await adapter._copy_working_entry_limit(ib, contract, request)

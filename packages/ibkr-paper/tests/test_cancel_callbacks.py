@@ -42,7 +42,7 @@ async def test_concurrent_cancellations_send_once_and_wait_for_the_native_outcom
     trade = SimpleNamespace(order=SimpleNamespace(orderId=4, permId=54, clientId=7),
                             orderStatus=SimpleNamespace(status='Submitted'))
     wire = Mock()
-    broker = SimpleNamespace(trades=lambda: [trade], wrapper=SimpleNamespace(clientId=7),
+    broker = SimpleNamespace(trades=lambda: [trade], wrapper=SimpleNamespace(clientId=8),
         client=SimpleNamespace(cancelOrder=wire), orderStatusEvent=OrderStatusEvent(),
         reqOpenOrdersAsync=AsyncMock(side_effect=AssertionError('No active result collection')))
 

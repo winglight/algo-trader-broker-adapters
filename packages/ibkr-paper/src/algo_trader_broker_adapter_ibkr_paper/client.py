@@ -1617,9 +1617,8 @@ class IBAsyncClient:
                 self._cancel_session = ib
                 self._cancel_sent.clear()
             matches = [trade for trade in ib.trades()
-                if trade.order.orderId == identifier and trade.order.clientId == ib.wrapper.clientId
-                and trade.order.permId > 0]
-            if len(matches) != 1:
+                if trade.order.orderId == identifier]
+            if len(matches) != 1 or (matches[0].order.permId or 0) <= 0:
                 raise IBOrderError("Cancellation awaits the exact native order in this IB session")
             trade = matches[0]
             state = trade.orderStatus.status
@@ -2619,10 +2618,10 @@ class IBAsyncClient:
                                code="broker_order_outcome_unknown") from exc
 
     async def _copy_working_entry_limit(self, ib: IB, contract: Any, requested: Any) -> tuple[Any, Any]:
-        for trade in ib.openTrades():
+        matches = [trade for trade in ib.openTrades() if trade.order.orderId == requested.orderId]
+        if len(matches) == 1:
+            trade = matches[0]
             existing = trade.order
-            if existing.orderId != requested.orderId or existing.clientId != ib.wrapper.clientId:
-                continue
             native = trade.contract
             if (native.secType != contract.secType or native.symbol != contract.symbol
                     or native.currency != contract.currency or (contract.conId and native.conId != contract.conId)
@@ -2631,7 +2630,7 @@ class IBAsyncClient:
                     or not requested.orderRef or existing.orderRef != requested.orderRef
                     or existing.totalQuantity != requested.totalQuantity
                     or trade.orderStatus.status not in {"Submitted", "PreSubmitted"}):
-                break
+                raise IBOrderError("Working entry limit is absent from the current IB session cache")
             modified = copy.copy(existing)
             modified.lmtPrice = requested.lmtPrice
             set_early_fields(modified, explicit_early_fields(requested))
@@ -2641,15 +2640,16 @@ class IBAsyncClient:
     async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any) -> Any:
         # The broker's current order carries its original TIF, OCA/parent,
         # trigger method, session and native client identity. Only price and size change.
-        for trade in ib.openTrades():
+        matches = [trade for trade in ib.openTrades() if trade.order.orderId == requested.orderId]
+        if len(matches) == 1:
+            trade = matches[0]
             existing = trade.order
-            if existing.orderId != requested.orderId or existing.clientId != ib.wrapper.clientId:
-                continue
             if (trade.contract.conId != contract.conId or existing.orderType != requested.orderType
+                    or existing.orderRef != requested.orderRef
                     or existing.action != requested.action
                     or (requested.account and existing.account != requested.account)
                     or trade.orderStatus.status not in {"Submitted", "PreSubmitted"}):
-                break
+                raise IBOrderError("Working stop is absent from the current IB session cache")
             modified = copy.copy(existing)
             modified.auxPrice = requested.auxPrice
             modified.totalQuantity = requested.totalQuantity

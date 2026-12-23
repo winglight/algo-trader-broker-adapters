@@ -540,6 +540,11 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
     async def request_executions(self, since: datetime | str | None = None) -> list[TradeUpdate]:
         return await self._client.request_executions(since)
 
+    async def recover_future_stop_executions(self, acknowledgements) -> list[TradeUpdate]:
+        from .future_stop_recovery import recover
+
+        return await self._client._read_connected_session(lambda ib: recover(ib, acknowledgements))
+
     async def request_completed_orders(self) -> list[TradeUpdate]:
         return await self._client.request_completed_orders()
 
