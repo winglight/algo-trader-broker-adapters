@@ -75,8 +75,9 @@ native replacement and exercise ports return explicit capability errors; TWS
 callback recovery continues through `reconcile_options`. The legacy
 `supports_options` flag remains false and legacy option endpoints still reject
 requests. Local's compatibility entrypoint delegates to this package while
-preserving its existing manifest entrypoint. The synthetic read walkthrough uses
-`ib_async 2.0.1`; no Gateway connection or real order is part of that check.
+preserving its existing manifest entrypoint. The runtime uses `ib_async 3.1.0`
+and requires IB Gateway or TWS 10.51 or later. The synthetic walkthrough runs
+without a Gateway connection or a real order.
 
 Account observations use explicit-account `reqAccountUpdatesMulti` and
 `reqPositionsMulti` request IDs/end markers, then a bounded all-open-API-order

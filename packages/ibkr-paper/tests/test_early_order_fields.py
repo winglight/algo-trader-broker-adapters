@@ -127,5 +127,5 @@ def test_legacy_client_rejects_early_order_fields():
 
     if hasattr(Order(), "includeEarly"):
         pytest.skip("requires the legacy client without EARLY fields")
-    with pytest.raises(IBOrderError, match="ib_async 3.0.0"):
+    with pytest.raises(IBOrderError, match="does not expose IB EARLY fields"):
         _order(include_early=False)

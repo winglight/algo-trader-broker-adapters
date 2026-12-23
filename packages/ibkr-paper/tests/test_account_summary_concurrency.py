@@ -136,12 +136,14 @@ async def test_invalid_portfolio_push_never_certifies_positions_or_retries_an_in
 
 @pytest.mark.asyncio
 async def test_concurrent_first_reads_and_cancelled_caller_share_one_native_subscription():
-    ib, started, finish = native(), asyncio.Event(), asyncio.Event()
-    async def load():
+    ib, started = native(), asyncio.Event()
+    request_id = 901
+    ib.client.getReqId = lambda: request_id
+
+    def request_summary(*_args):
         started.set()
-        await finish.wait()
-        ib.wrapper.acctSummary.update(a=value('fixture-a', 10), b=value('fixture-b', 20))
-    ib.reqAccountSummaryAsync = AsyncMock(side_effect=load)
+
+    ib.client.reqAccountSummary = Mock(side_effect=request_summary)
     client = client_for(ib)
     cancelled = asyncio.create_task(client.get_account_summary('fixture-a'))
     await started.wait()
@@ -150,14 +152,16 @@ async def test_concurrent_first_reads_and_cancelled_caller_share_one_native_subs
         await cancelled
     reads = [asyncio.create_task(client.get_account_summary('fixture-a' if n % 2 == 0 else 'fixture-b')) for n in range(100)]
     await asyncio.sleep(0)
-    assert ib.reqAccountSummaryAsync.await_count == 1
-    finish.set()
+    ib.client.reqAccountSummary.assert_called_once()
+    ib.wrapper.accountSummary(request_id, 'fixture-a', 'NetLiquidation', '10', 'USD')
+    ib.wrapper.accountSummary(request_id, 'fixture-b', 'NetLiquidation', '20', 'USD')
+    ib.wrapper.accountSummaryEnd(request_id)
     results = await asyncio.gather(*reads)
     assert [rows[0].value for rows in results] == ['10' if n % 2 == 0 else '20' for n in range(100)]
     # Native subscription updates remain live; no copied response cache.
-    ib.wrapper.acctSummary['a'] = value('fixture-a', 30)
+    ib.wrapper.accountSummary(request_id, 'fixture-a', 'NetLiquidation', '30', 'USD')
     assert (await client.get_account_summary('fixture-a'))[0].value == '30'
-    assert ib.reqAccountSummaryAsync.await_count == 1
+    ib.client.reqAccountSummary.assert_called_once()
 
 
 @pytest.mark.asyncio

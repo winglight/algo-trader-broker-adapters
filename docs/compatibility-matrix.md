@@ -62,7 +62,8 @@
 The default branch implements explicit Paper and Live account scopes, defaulting
 to Paper. It adds bounded SPY/QQQ contract reads, `IBKR_LIVE` quote snapshots and
 guarded OPT/BAG order paths under `options/1.0`. The synthetic walkthrough uses
-`ib_async 2.0.1` without connecting to Gateway or submitting a real order.
+`ib_async 3.1.0` without connecting to Gateway or submitting a real order.
+This client requires IB Gateway or TWS 10.51 or later.
 Account certification and activation still require M4/M5, including permissions,
 limits and emergency-exit evidence. The table above describes the public
 support baseline. See the [package README](../packages/ibkr-paper/README.md) for

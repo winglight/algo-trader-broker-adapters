@@ -6,7 +6,7 @@ from .exceptions import IBOrderError
 
 EARLY_FIELDS = ("includeEarly", "conditionsIncludeEarly")
 EARLY_SERVER_VERSION = 228
-# Canonical inbound ids from the ib_async 3.0.0 decoder.
+# Canonical inbound IDs from the IB protobuf decoder.
 _ORDER_REPLIES = (5, 101)  # openOrder, completedOrder
 
 
@@ -14,7 +14,7 @@ def set_early_fields(order, values):
     if not values:
         return
     if any(not hasattr(order, name) for name in values):
-        raise IBOrderError("IB EARLY fields require ib_async 3.0.0", code="ib_early_order_unsupported")
+        raise IBOrderError("The native client does not expose IB EARLY fields", code="ib_early_order_unsupported")
     for name, value in values.items():
         setattr(order, name, value)
     order._ati_early_fields = tuple(values)
