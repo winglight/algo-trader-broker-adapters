@@ -226,9 +226,9 @@ def _ib_with_stop_session_readback() -> IB:
 
     # IBKR defines RT Volume as a tickString payload. Some Gateway feeds
     # also send its type through numeric callbacks, where it has no mapping.
-    def receive_price_size_tick(req_id, tick_type, price, size):
-        if tick_type != _RT_VOLUME_TICK_TYPE:
-            price_size_tick(req_id, tick_type, price, size)
+    def receive_price_size_tick(reqId, tickType, price, size, *attributes, **metadata):
+        if tickType != _RT_VOLUME_TICK_TYPE:
+            price_size_tick(reqId, tickType, price, size, *attributes, **metadata)
 
     def receive_size_tick(req_id, tick_type, size):
         if tick_type != _RT_VOLUME_TICK_TYPE:

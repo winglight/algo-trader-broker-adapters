@@ -52,17 +52,46 @@ def test_numeric_rt_volume_does_not_interrupt_native_ticks(caplog):
     ticker = start_market_data(ib.wrapper, 900, contract)
     decoder = ib.client.decoder
     ib.wrapper.lastTime = datetime.now(timezone.utc)
+    rt_volume = '25101;4;1797858242711;123;25100;true'
 
-    decoder.interpret(['1', '6', '900', '48', '42', '9', '0'])
-    decoder.interpret(['2', '6', '900', '48', '9'])
+    if hasattr(decoder, 'processProtoBuf'):
+        from ib_async._pb.TickPrice_pb2 import TickPrice
+        from ib_async._pb.TickSize_pb2 import TickSize
+        from ib_async._pb.TickString_pb2 import TickString
+
+        def price_tick(kind, price, size):
+            frame = TickPrice(reqId=900, tickType=kind, price=price, size=str(size), attrMask=1)
+            decoder.processProtoBuf(1, frame.SerializeToString())
+
+        def size_tick(kind, size):
+            frame = TickSize(reqId=900, tickType=kind, size=str(size))
+            decoder.processProtoBuf(2, frame.SerializeToString())
+
+        def volume_tick():
+            frame = TickString(reqId=900, tickType=48, value=rt_volume)
+            decoder.processProtoBuf(46, frame.SerializeToString())
+    else:
+        def price_tick(kind, price, size):
+            decoder.interpret(['1', '6', '900', str(kind), str(price), str(size), '0'])
+
+        def size_tick(kind, size):
+            decoder.interpret(['2', '6', '900', str(kind), str(size)])
+
+        def volume_tick():
+            decoder.interpret(['46', '1', '900', '48', rt_volume])
+
+    price_tick(48, 42, 9)
+    size_tick(48, 9)
     assert not ticker.ticks
     assert not caplog.records
 
-    decoder.interpret(['1', '6', '900', '4', '25100', '2', '0'])
-    decoder.interpret(['2', '6', '900', '5', '3'])
+    price_tick(4, 25100, 2)
+    size_tick(5, 3)
     assert (ticker.last, ticker.lastSize) == (25100, 3)
+    if hasattr(decoder, 'processProtoBuf'):
+        assert ticker.tickAttrib.canAutoExecute
 
-    decoder.interpret(['46', '1', '900', '48', '25101;4;1797858242711;123;25100;true'])
+    volume_tick()
     assert (ticker.last, ticker.lastSize, ticker.rtVolume) == (25101, 4, 123)
 
 
