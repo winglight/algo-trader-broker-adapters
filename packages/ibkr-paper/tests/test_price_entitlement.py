@@ -9,7 +9,7 @@ from ._native_fixture import market_contracts, market_data, start_market_data
 from algo_trader_broker_adapter_ibkr_paper.native_requests import find_ticker_request
 from ib_async import IB, Future
 
-from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
+from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient, _ib_with_stop_session_readback
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 from algo_trader_broker_adapter_ibkr_paper.exceptions import IBMarketDataError
 
@@ -44,6 +44,26 @@ def tick(ib, req_id, value=30.5):
     ib.wrapper.lastTime = datetime.now(timezone.utc)
     ib.wrapper.priceSizeTick(req_id, 4, value, 1)
     ib.wrapper.tcpDataProcessed()
+
+
+def test_numeric_rt_volume_does_not_interrupt_native_ticks(caplog):
+    ib = _ib_with_stop_session_readback()
+    contract = Future('MNQ', '20270319', 'CME', conId=123)
+    ticker = start_market_data(ib.wrapper, 900, contract)
+    decoder = ib.client.decoder
+    ib.wrapper.lastTime = datetime.now(timezone.utc)
+
+    decoder.interpret(['1', '6', '900', '48', '42', '9', '0'])
+    decoder.interpret(['2', '6', '900', '48', '9'])
+    assert not ticker.ticks
+    assert not caplog.records
+
+    decoder.interpret(['1', '6', '900', '4', '25100', '2', '0'])
+    decoder.interpret(['2', '6', '900', '5', '3'])
+    assert (ticker.last, ticker.lastSize) == (25100, 3)
+
+    decoder.interpret(['46', '1', '900', '48', '25101;4;1797858242711;123;25100;true'])
+    assert (ticker.last, ticker.lastSize, ticker.rtVolume) == (25101, 4, 123)
 
 
 @pytest.mark.asyncio

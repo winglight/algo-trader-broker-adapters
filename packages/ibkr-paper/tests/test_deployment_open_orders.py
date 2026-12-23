@@ -5,14 +5,14 @@ from unittest.mock import Mock
 import pytest
 
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient, IBConnectionError
+from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 
 
 @pytest.mark.parametrize("outcome", ["current", "disconnect", "fail"])
 @pytest.mark.parametrize("operation", ["deployment", "quantity-limit"])
 def test_open_orders_use_only_current_connected_observations(outcome, operation):
     async def scenario():
-        client = object.__new__(IBAsyncClient)
-        client._connected = asyncio.Event()
+        client = IBAsyncClient(IBGatewaySettings())
         client._connected.set()
         client._connected_since = object()
         ib = SimpleNamespace(isConnected=lambda: client._connected.is_set())

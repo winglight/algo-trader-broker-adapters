@@ -210,6 +210,7 @@ def _is_invalid_historical_datetime_error(code: int | None, message: Any) -> boo
 
 _MARKET_DEPTH_PERMISSION_ERROR_CODES = {10089, 10092, 309}
 _ORDER_REJECTION_ERROR_CODES = {201}
+_RT_VOLUME_TICK_TYPE = 48
 IBKR_ADAPTER_ID = "ibkr_paper"
 
 
@@ -220,6 +221,21 @@ def _ib_with_stop_session_readback() -> IB:
     wrapper = ib.wrapper
     open_order = wrapper.openOrder
     completed_order = wrapper.completedOrder
+    price_size_tick = wrapper.priceSizeTick
+    size_tick = wrapper.tickSize
+
+    # IBKR defines RT Volume as a tickString payload. Some Gateway feeds
+    # also send its type through numeric callbacks, where it has no mapping.
+    def receive_price_size_tick(req_id, tick_type, price, size):
+        if tick_type != _RT_VOLUME_TICK_TYPE:
+            price_size_tick(req_id, tick_type, price, size)
+
+    def receive_size_tick(req_id, tick_type, size):
+        if tick_type != _RT_VOLUME_TICK_TYPE:
+            size_tick(req_id, tick_type, size)
+
+    wrapper.priceSizeTick = receive_price_size_tick
+    wrapper.tickSize = receive_size_tick
 
     def receive_open_order(order_id, contract, order, state):
         # ib_async only refreshes selected fields on an existing trade.
@@ -296,6 +312,7 @@ class IBAsyncClient:
         self._cancel_session: IB | None = None
         self._cancel_sent: set[int] = set()
         self._connected = asyncio.Event()
+        self._upstream_lost = False
         self._client_id = settings.client_id
         self._trade_update_handler: Callable[[TradeUpdate], Awaitable[None]] | None = None
         self._position_update_handler: Callable[[list[PositionItem]], Awaitable[None]] | None = None
@@ -358,7 +375,7 @@ class IBAsyncClient:
 
     @property
     def is_connected(self) -> bool:
-        return self._connected.is_set()
+        return self._connected.is_set() and not self._upstream_lost
 
     @property
     def client_id(self) -> int:
@@ -420,7 +437,7 @@ class IBAsyncClient:
 
         connected = False
         with suppress(Exception):
-            connected = bool(self._connected.is_set() and self._ib is not None and self._ib.isConnected())
+            connected = bool(self.is_connected and self._ib is not None and self._ib.isConnected())
         return {
             "connected": connected,
             "connected_since": self._connected_since,
@@ -488,6 +505,7 @@ class IBAsyncClient:
             return
         self._ib = None
         self._connected.clear()
+        self._upstream_lost = False
         self._connected_since = None
         self._connected_host = None
         with suppress(Exception):
@@ -673,6 +691,7 @@ class IBAsyncClient:
 
                     self._ib = ib
                     self._loop = asyncio.get_running_loop()
+                    self._upstream_lost = False
                     self._connected.set()
                     self._connected_since = datetime.now(timezone.utc)
                     self._client_id = client_id
@@ -728,6 +747,8 @@ class IBAsyncClient:
         async with self._connect_lock:
             ib = self._ib
             self._ib = None
+            if asyncio.current_task() is not self._reconnect_task:
+                self._upstream_lost = False
             if self._connected.is_set() or ib is not None:
                 self._connected.clear()
                 self._connected_since = None
@@ -760,6 +781,8 @@ class IBAsyncClient:
         This method retries connection establishment using exponential backoff
         to handle transient connectivity issues and gateway restarts.
         """
+        if self._upstream_lost and asyncio.current_task() is not self._reconnect_task:
+            raise IBConnectionError("IB Gateway lost upstream connectivity; session recovery is pending")
         if self._connected.is_set():
             assert self._ib is not None
             if self._ib.isConnected():
@@ -2892,6 +2915,8 @@ class IBAsyncClient:
             if account_value_event is not None:
 
                 def _handle_account_value_event(*args: Any) -> None:
+                    if self._ib is not ib or self._upstream_lost:
+                        return
                     item = self._account_summary_item_from_event(*args)
                     if item is not None:
                         self._dispatch_account_summary([item])
@@ -3029,7 +3054,7 @@ class IBAsyncClient:
 
         async def _invoke() -> None:
             stream = getattr(ib, 'ati_positions', None)
-            if (self._ib is not ib or not self._connected.is_set() or self._position_update_handler is not handler
+            if (self._ib is not ib or not self.is_connected or self._position_update_handler is not handler
                     or isinstance(ib, IB) and (stream is None or stream.ready_at is None)):
                 return
             try:
@@ -3040,7 +3065,7 @@ class IBAsyncClient:
         asyncio.run_coroutine_threadsafe(_invoke(), loop)
 
     def _emit_position_snapshot(self, ib: IB, source: str) -> None:
-        if self._position_update_handler is None or self._ib is not ib or not self._connected.is_set():
+        if self._position_update_handler is None or self._ib is not ib or not self.is_connected:
             return
         try:
             positions = self._snapshot_positions(ib)
@@ -3326,18 +3351,18 @@ class IBAsyncClient:
 
     async def _read_connected_session(self, func: Callable[[IB], Awaitable[T]]) -> T:
         ib, connected_at = self._ib, self._connected_since
-        if ib is None or not self._connected.is_set() or not ib.isConnected():
+        if ib is None or not self.is_connected or not ib.isConnected():
             raise IBConnectionError("A current connected IB session is required")
         result = await func(ib)
         if (self._ib is not ib or self._connected_since != connected_at
-                or not self._connected.is_set() or not ib.isConnected()):
+                or not self.is_connected or not ib.isConnected()):
             raise IBConnectionError("IB connection changed during the native read")
         return result
 
     def option_event_connection(self):
         """Current native callback source; never initiates a connection."""
         ib = self._ib
-        if ib is None or not self._connected.is_set() or not ib.isConnected():
+        if ib is None or not self.is_connected or not ib.isConnected():
             raise IBConnectionError("Option events require the current connected IB session")
         return ib
 
@@ -3427,7 +3452,7 @@ class IBAsyncClient:
                 last_exc = exc
                 connected = False
                 with suppress(Exception):
-                    connected = bool(self._connected.is_set() and ib.isConnected())
+                    connected = bool(self.is_connected and ib.isConnected())
                 if connected:
                     LOGGER.warning(
                         "IB async call timed out while connection is still healthy; not reconnecting (attempt %s, call=%s)",
@@ -3456,6 +3481,8 @@ class IBAsyncClient:
             return
 
         def _handle_error(*args: Any) -> None:
+            if self._ib is not ib:
+                return
             # Support both (code, msg, obj) and (reqId, code, msg, obj)
             if len(args) >= 4:
                 _, code, msg, _ = args[:4]
@@ -3467,6 +3494,10 @@ class IBAsyncClient:
             # 1100 = connectivity lost
             # 1101 = connectivity restored, data lost and requests should be recovered
             # 1102 = connectivity restored, data maintained
+            if code in {1100, 1101}:
+                # The local API socket can survive an upstream loss. Keep the
+                # session unavailable until the pending replacement is ready.
+                self._upstream_lost = True
             if code in {1100, 1101, 2100, 2101}:
                 stream = getattr(ib, 'ati_positions', None)
                 if stream is not None:
@@ -3485,6 +3516,8 @@ class IBAsyncClient:
                     msg,
                 )
             elif code == 1102:
+                if self._upstream_lost:
+                    return  # The old portfolio observation was already invalidated.
                 connected = False
                 with suppress(Exception):
                     connected = bool(self._connected.is_set() and ib.isConnected())

@@ -1,11 +1,12 @@
 """Synthetic source failures must not retire another healthy IB session."""
 import asyncio
 from types import SimpleNamespace as N
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from algo_trader_broker_adapter_ibkr_paper.adapter import IBKRPaperAdapter
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
+from algo_trader_broker_adapter_ibkr_paper.exceptions import IBConnectionError
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 from algo_trader_broker_sdk import BrokerConnectionError
 
@@ -137,3 +138,60 @@ async def test_reconnect_cooldown_cannot_disconnect_a_replacement_session(monkey
 def test_connection_snapshot_does_not_call_dead_native_socket_connected():
     client=client_for(N(isConnected=lambda:False))
     assert client._connected.is_set() and not client.connection_state_snapshot()['connected']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code', [1100, 1101])
+async def test_native_outage_fences_session_while_reconnect_is_pending(code):
+    from ib_async import IB
+
+    ib = IB()
+    ib.isConnected = lambda: True
+    ib.ati_positions = N(invalidate=Mock())
+    client = IBAsyncClient(IBGatewaySettings(client_id=20))
+    client._ib = ib
+    client._connected.set()
+    client._install_core_listeners_once(ib)
+    client._schedule_reconnect = AsyncMock()
+    connection_notice = Mock()
+    client.add_connection_listener(connection_notice)
+
+    async def read(native):
+        native.errorEvent.emit(-1, code, 'Upstream connection changed', None)
+        return 'old session result'
+
+    with pytest.raises(IBConnectionError, match='changed during the native read'):
+        await client.read_options(read)
+    assert not client.connection_state_snapshot()['connected']
+    ib.ati_positions.invalidate.assert_called_once()
+    with pytest.raises(IBConnectionError, match='recovery is pending'):
+        await client.ensure_connected()
+    with pytest.raises(IBConnectionError, match='current connected IB session'):
+        client.option_event_connection()
+
+    ib.errorEvent.emit(-1, 1102, 'Data maintained', None)
+    connection_notice.assert_not_called()
+    await asyncio.sleep(0)
+    client._schedule_reconnect.assert_awaited_once_with(reason=f'ib_error_{code}', expected_ib=ib)
+    client._ib = None
+
+
+@pytest.mark.asyncio
+async def test_data_maintained_notice_keeps_current_healthy_session():
+    from ib_async import IB
+
+    ib = IB()
+    ib.isConnected = lambda: True
+    client = IBAsyncClient(IBGatewaySettings(client_id=20))
+    client._ib = ib
+    client._connected.set()
+    client._install_core_listeners_once(ib)
+    connection_notice = Mock()
+    client.add_connection_listener(connection_notice)
+
+    ib.errorEvent.emit(-1, 1102, 'Data maintained', None)
+
+    assert await client.ensure_connected() is ib
+    state, payload = connection_notice.call_args.args
+    assert state == 'restored' and payload['code'] == 1102
+    client._ib = None
