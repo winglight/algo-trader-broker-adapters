@@ -40,7 +40,11 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
     greeks = GreekCapture(ib)
     loop = asyncio.get_running_loop()
     protection = request.purpose == 'PROTECTION'
-    generic_ticks = '' if protection else '101' if open_interest_only else '100,101'
+    # Scheduled live screening uses OI and model ticks. Volume is only
+    # descriptive here. A thin contract may have no volume event at all.
+    volume_optional = (request.purpose == 'RESEARCH' and not closed and not open_interest_only
+                       and getattr(request, 'volume_optional', False) is True)
+    generic_ticks = '' if protection else '101' if open_interest_only or volume_optional else '100,101'
 
     async def wait_until(ready, deadline):
         while not ready():
@@ -125,6 +129,8 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             # when the broker has sent OI and volume, even without model ticks.
             all_closed = len(closed) == len(bound_subscriptions)
             def metrics_ready():
+                if volume_optional:
+                    return all(observed_interest(ticker) for _, ticker in subscriptions)
                 return all('oi' in observations[id(ticker)] and 'volume' in observations[id(ticker)]
                            for _, ticker in subscriptions)
 
@@ -136,8 +142,14 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
                 metrics_deadline = deadline if request.prefer_closed_reference else min(deadline, loop.time() + 1)
             await wait_until(metrics_ready, metrics_deadline)
             greeks_deadline = min(metrics_deadline, loop.time() + CLOSED_GREEKS_GRACE_SECONDS) if all_closed else metrics_deadline
-            await wait_until(lambda: all(normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[4] is not None
-                                        for binding, (req_id, ticker) in bound_subscriptions), greeks_deadline)
+            def models_ready():
+                for binding, (req_id, ticker) in bound_subscriptions:
+                    fields = normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))
+                    if fields[4] is None or (volume_optional and None in fields[:4]):
+                        return False
+                return True
+
+            await wait_until(models_ready, greeks_deadline)
         received, quotes, missing = now_wire(), [], []
         all_side_times = []
         for binding, (req_id, ticker) in bound_subscriptions:

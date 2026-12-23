@@ -196,6 +196,11 @@ async def test_research_keeps_request_until_later_greeks_after_oi_and_volume(mon
 
 
 @pytest.mark.asyncio
+async def test_screening_without_volume_waits_for_oi_and_later_greeks_only(monkeypatch):
+    await read_flow(monkeypatch, delayed_greeks=True, research_early_metrics=True, optional_volume=True)
+
+
+@pytest.mark.asyncio
 async def test_account_joins_independent_position_and_funds_callbacks_after_history(monkeypatch):
     await read_flow(monkeypatch, parallel_account_sources=True)
 
@@ -238,7 +243,7 @@ def flex_xml(contract, binding, *, account="DU-OPTIONS-FIXTURE", kind="Assignmen
     return tostring(root)
 
 
-async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_snapshot=None, exercise_orders=False, gate_factory=None, consume_event=None, cancel_sender=None, preview_reader=None, calendar_reader=None, delayed_greeks=False, research_early_metrics=False, parallel_account_sources=False, cached_position_metadata=False):
+async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_snapshot=None, exercise_orders=False, gate_factory=None, consume_event=None, cancel_sender=None, preview_reader=None, calendar_reader=None, delayed_greeks=False, research_early_metrics=False, parallel_account_sources=False, cached_position_metadata=False, optional_volume=False):
     expiry = (datetime.now(timezone.utc) + timedelta(days=30)).date()
     expiry_native, expiry_occ = expiry.strftime("%Y%m%d"), expiry.strftime("%y%m%d")
     ib = IB()
@@ -277,7 +282,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         return [OptionChain("SMART", "100", "SPY", "100", {expiry_native}, {590.0, 595.0})]
 
     def subscribe(req_id, contract, generic, snapshot, regulatory, options):
-        assert generic == "100,101" and snapshot is False and regulatory is False
+        assert generic == ("101" if optional_volume else "100,101") and snapshot is False and regulatory is False
 
         def unavailable():
             ib.wrapper.lastTime = datetime.now(timezone.utc)
@@ -292,8 +297,9 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
             ib.wrapper.priceSizeTick(req_id, 1, 1.25, 5)
             ib.wrapper.priceSizeTick(req_id, 2, 1.30, 7)
             if research_early_metrics:
-                ib.wrapper.tickSize(req_id, 27, 100)
-                ib.wrapper.tickSize(req_id, 8, 100)
+                ib.wrapper.tickSize(req_id, 27 if contract.right == 'C' else 28, 100)
+                if not optional_volume:
+                    ib.wrapper.tickSize(req_id, 8, 100)
             def receive_greeks():
                 ib.wrapper.tickOptionComputation(req_id, 13, 0, .25, .550000000000045, 1.275, .01, .02, .12, -.03, 590.)
                 ib.wrapper.tcpDataProcessed()
@@ -361,7 +367,21 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert adapter._option_bound_contracts(request, fresh=True)[0].conId == 1590
         with pytest.raises(BrokerContractError, match='current exact native qualification'):
             adapter._option_bound_contracts(replace(request, bindings=(replace(bindings[0],metadata_version='changed'),bindings[1])))
-        snapshot = await adapter.option_snapshot(request)
+        assert 'volume_optional' not in dataclass_to_payload(request)
+        if optional_volume:
+            request = replace(request, volume_optional=True)
+            assert option_from_payload(SnapshotRequest, dataclass_to_payload(request)) == request
+            for change in (dict(purpose='ENTRY'), dict(purpose='PROTECTION'),
+                           dict(prefer_closed_reference=True), dict(feed='IBKR_OPEN_INTEREST')):
+                with pytest.raises(BrokerContractError, match='Optional volume'):
+                    replace(request, **change)
+            async with asyncio.timeout(.6):
+                snapshot = await adapter.option_snapshot(request)
+            assert all(q.oi == 100 and q.volume is None for q in snapshot.quotes)
+            optional_volume = False
+            request = replace(request, volume_optional=None)
+        else:
+            snapshot = await adapter.option_snapshot(request)
         assert snapshot.complete and not snapshot.missing_contract_ids
         assert all((q.bid, q.ask, q.bid_size, q.ask_size, q.quality) == ("1.25", "1.3", 5, 7, "EXECUTABLE")
                    for q in snapshot.quotes)
