@@ -403,26 +403,29 @@ async def test_frozen_reference_reads_on_separate_socket_without_entering_live_q
 
 
 @pytest.mark.asyncio
-async def test_protection_snapshot_waits_for_a_live_uncrossed_book(monkeypatch):
+@pytest.mark.parametrize("purpose", ["PROTECTION", "ENTRY"])
+async def test_execution_snapshot_waits_for_a_live_uncrossed_book(monkeypatch, purpose):
     from algo_trader_broker_adapter_ibkr_paper.options_quotes import read_snapshot
 
     ib = IB()
     native = Option('QQQ', '20261209', 650, 'C', 'SMART', conId=123)
     binding = N(canonical_id=CID, broker_contract_id='123')
-    request = N(bindings=(binding,), purpose='PROTECTION', max_age_ms=1000,
+    request = N(bindings=(binding,), purpose=purpose, max_age_ms=1000,
                 max_leg_skew_ms=250, account='fixture', feed='IBKR_LIVE')
     cancelled = []
     monkeypatch.setattr(ib.client, 'getReqId', lambda: 43)
     monkeypatch.setattr(ib.client, 'cancelMktData', cancelled.append)
 
     def subscribe(req_id, _, generic, *args):
-        assert generic == ''
+        assert generic == ('' if purpose == 'PROTECTION' else '100,101')
 
         def publish(data_type, bid, ask):
             ib.wrapper.lastTime = datetime.now(timezone.utc)
             ib.wrapper.marketDataType(req_id, data_type)
             ib.wrapper.priceSizeTick(req_id, 1, bid, 10)
             ib.wrapper.priceSizeTick(req_id, 2, ask, 10)
+            if purpose == 'ENTRY':
+                ib.wrapper.tickOptionComputation(req_id, 13, 0, .25, .55, 2.1, .01, .02, .12, -.03, 650.)
             ib.wrapper.tcpDataProcessed()
 
         loop = asyncio.get_running_loop()

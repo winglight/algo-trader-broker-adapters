@@ -93,10 +93,10 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             return len(sides) == 2 and all(side[0] is not None for side in sides.values())
 
         def books_ready():
-            if protection:
+            if protection or request.purpose == 'ENTRY':
                 now = datetime.now(timezone.utc)
                 clocks = []
-                for _, ticker in subscriptions:
+                for binding, (req_id, ticker) in bound_subscriptions:
                     sides = ticks[id(ticker)]
                     if ticker.marketDataType != 1 or not native_book(ticker):
                         return False
@@ -104,15 +104,21 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
                     ask, ask_size, ask_at = sides["ask"]
                     if None in (bid_size, ask_size) or not 0 <= Decimal(bid) <= Decimal(ask) or Decimal(ask) <= 0:
                         return False
+                    if not protection:
+                        # Model callbacks can follow an initial zero-size,
+                        # stale or crossed book. Keep this same subscription
+                        # until all ENTRY legs are usable at the same time.
+                        if not bid_size or not ask_size or Decimal(bid) <= 0:
+                            return False
+                        if None in normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[:4]:
+                            return False
                     clocks.extend((bid_at, ask_at))
                 return (max(clocks) <= now
                         and now - min(clocks) < timedelta(milliseconds=request.max_age_ms)
                         and max(clocks) - min(clocks) <= timedelta(milliseconds=request.max_leg_skew_ms))
             return all((request.purpose == 'RESEARCH' and binding.canonical_id in closed)
-                       or (native_book(ticker)
-                           and (request.purpose != 'ENTRY' or all(value is not None for value in
-                                normalized_greeks(greeks.observation(req_id, binding, ticker.marketDataType))[:4])))
-                       for binding, (req_id, ticker) in bound_subscriptions)
+                       or native_book(ticker)
+                       for binding, (_, ticker) in bound_subscriptions)
 
         def observed_interest(ticker):
             return ticker.marketDataType == 1 and 'oi' in observations[id(ticker)]
