@@ -4074,6 +4074,16 @@ def _fill_to_update(
     else:
         pass
 
+    # A submitted stock order may be unqualified (conId=0). The native
+    # execution carries its own contract. Never infer a conId from a symbol.
+    native = _contract_to_dict(getattr(fill, "contract", None))
+    submitted = payload.get("contract") or {}
+    if (submitted.get("secType") == native.get("secType") == "STK"
+            and submitted.get("symbol") and submitted["symbol"] == native.get("symbol")
+            and not submitted.get("conId") and type(native.get("conId")) is int and native["conId"] > 0
+            and all(not submitted.get(k) or submitted[k] == native.get(k)
+                    for k in ("currency", "localSymbol", "primaryExchange", "tradingClass"))):
+        payload["contract"] = native
     payload["fill"] = {
         "time": timestamp,
         "execution": _execution_to_dict(execution),
