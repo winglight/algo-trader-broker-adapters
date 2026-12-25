@@ -755,6 +755,10 @@ class IBOptionReads:
 
         async def read(ib, bound):
             contracts = self._option_bound_contracts(request, fresh=True)
+            if request.purpose == 'ENTRY':
+                current_book = self._current_option_book(request, bound)
+                if current_book is not None:
+                    return current_book
             if request.purpose == 'PROTECTION':
                 current_book = self._current_option_book(request, bound)
                 if current_book is not None:
@@ -835,6 +839,20 @@ class IBOptionReads:
                 or now - min(clocks) >= timedelta(milliseconds=request.max_age_ms)
                 or skew > request.max_leg_skew_ms):
             return None
+        if request.purpose == 'ENTRY':
+            # Leave time for the consumer to sign. Protection quotes alone
+            # cannot stand in for the live, sized model-backed entry book.
+            budget = timedelta(milliseconds=min(500, request.max_age_ms / 2))
+            for q, binding in zip(quotes, request.bindings):
+                if (q.feed != FEED or q.entitlement_scope != request.account
+                        or q.native_greeks is None or not q.greeks_as_of
+                        or None in (q.delta, q.gamma, q.vega_per_vol_point, q.theta_per_day)
+                        or not q.bid_size or not q.ask_size or not q.bid or not q.ask
+                        or not 0 < Decimal(q.bid) <= Decimal(q.ask)
+                        or not timedelta(0) <= now - timestamp(q.greeks_as_of) < budget
+                        or now - timestamp(q.quote_at) >= budget
+                        or timestamp(q.quote_at) < timestamp(binding.qualified_at)):
+                    return None
         return OptionMarketSnapshot(str(uuid4()), quotes, (), True, skew, now_wire())
 
     async def option_cached_executable_snapshot(self, request):

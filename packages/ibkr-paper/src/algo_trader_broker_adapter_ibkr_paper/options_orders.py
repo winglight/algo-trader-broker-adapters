@@ -305,12 +305,30 @@ class IBOptionOrders:
                 if order_id == order.orderId and native_order.clientId == order.clientId:
                     records.append(dict(kind="openOrder", order_id=order_id, contract=raw_value(native_contract),
                         order=raw_value(native_order), state=raw_value(state), observed_at=now_wire()))
+                    if native_order.permId > 0 and state.status in _NATIVE_STATES:
+                        ready.set()
+
+            def status_changed(trade):
+                # ib_async can deliver PendingSubmit in openOrder and the
+                # actual acknowledgement only via orderStatus. Match the
+                # permanent ID against the native trade, never a local draft.
+                state, native = trade.orderStatus, trade.order
+                if (state.status in _NATIVE_STATES and state.permId > 0
+                        and state.permId == native.permId
+                        and state.clientId == native.clientId == order.clientId
+                        and state.orderId == native.orderId == order.orderId
+                        and native.account == bound.native_account_ref
+                        and native.orderRef == request.client_order_id):
+                    records.append(dict(kind="orderStatus", order_id=state.orderId,
+                        contract=raw_value(trade.contract), order=raw_value(native),
+                        state=raw_value(state), observed_at=now_wire()))
                     ready.set()
 
             def error(req_id, code, message, *args):
                 if req_id == order.orderId:
                     records.append(dict(kind="error", order_id=req_id, code=code, message=message, observed_at=now_wire()))
-                    ready.set()
+                    if code == 201:
+                        ready.set()
 
             await wait_transport(ib.client, request)
             await gate.prepare()
@@ -319,6 +337,7 @@ class IBOptionOrders:
             await wait_transport(ib.client, request)
             current()
             ib.errorEvent += error
+            ib.orderStatusEvent += status_changed
             try:
                 with observe_callbacks(ib.wrapper, {"openOrder": opened}):
                     gate.consume()
@@ -328,13 +347,16 @@ class IBOptionOrders:
                     log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f',
                              request.command_id, now_wire(), (perf_counter()-entered)*1000)
                     try:
-                        await asyncio.wait_for(ready.wait(), 2.0)
+                        # A warning or PendingSubmit is not a receipt. Keep
+                        # observing this one send, never repeat placeOrder.
+                        await asyncio.wait_for(ready.wait(), 6.0)
                     except asyncio.TimeoutError:
                         pass
             except Exception as exc:
                 raise BrokerOrderError("IB option outcome is unknown; reconcile without resending",
                                        code="broker_order_outcome_unknown") from exc
             finally:
+                ib.orderStatusEvent -= status_changed
                 ib.errorEvent -= error
                 if gate.consumed:
                     await sink(OptionRawEvent(bound.scope, "IB_OPTION_SUBMISSION", raw_bytes(dict(
@@ -349,6 +371,10 @@ def matches_open_close(returned, prepared):
     # what-if responses may omit it; the retained request remains the intent.
     # A reported, contradictory intent must still be rejected.
     return prepared in {"O", "C"} and returned in {"", prepared}
+
+
+_NATIVE_STATES = {"Submitted": "ACKNOWLEDGED", "PreSubmitted": "ACKNOWLEDGED", "Filled": "ACKNOWLEDGED", "PendingCancel": "CANCEL_PENDING",
+                      "Cancelled": "CANCELED", "ApiCancelled": "CANCELED"}
 
 
 def acknowledgement(request, prepared_order, records):
@@ -380,8 +406,7 @@ def acknowledgement(request, prepared_order, records):
             # leg quantities. Those still come only from exact OPT executions.
             # Fast fills can arrive inside the initial openOrder callback;
             # leaving that accepted submission UNKNOWN strands its raw receipt.
-            status = {"Submitted": "ACKNOWLEDGED", "PreSubmitted": "ACKNOWLEDGED", "Filled": "ACKNOWLEDGED", "PendingCancel": "CANCEL_PENDING",
-                      "Cancelled": "CANCELED", "ApiCancelled": "CANCELED"}.get(record["state"]["status"], "SUBMISSION_UNKNOWN")
+            status = _NATIVE_STATES.get(record["state"]["status"], "SUBMISSION_UNKNOWN")
     # Parent/BAG summaries never fabricate per-leg fills. Actual OPT execution
     # callbacks are reconciled by the separate event source.
     return OptionOrderState(request.command_id, request.client_order_id, parent, status, request.groups, 0, request.groups,

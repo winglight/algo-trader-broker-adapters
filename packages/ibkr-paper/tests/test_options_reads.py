@@ -388,6 +388,10 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert all(q.provider == "IBKR" and q.greeks_as_of == q.native_greeks.observed_at
                    and (q.delta, q.gamma, q.vega_per_vol_point, q.theta_per_day, q.iv_decimal)
                    == ("0.55", "0.02", "0.12", "-0.03", "0.25") for q in snapshot.quotes)
+        if request.purpose == "ENTRY":
+            fast = await adapter.option_snapshot(request)
+            assert fast.quotes == snapshot.quotes and fast.snapshot_id != snapshot.snapshot_id
+            assert canceled == [1000, 1001]
         assert capabilities.greeks.reason_codes == ()
         assert all(q.native_greeks.inputs_asof is None and q.native_greeks.units == "PER_SHARE_PER_VOL_POINT_PER_DAY"
                    and q.native_greeks.model_version is None for q in snapshot.quotes)
@@ -825,6 +829,13 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         if returned_contract.secType == 'BAG':
             returned_contract.comboLegs.reverse()  # Native callback row order is not economic leg identity.
         native_orders[native.orderId] = [returned_contract, native, OrderState(status="Submitted")]
+        if returned_contract.secType == 'BAG' and not gate_factory:
+            ib.errorEvent.emit(native.orderId, 2109, "non-terminal warning", None)
+            asyncio.get_running_loop().call_soon(ib.wrapper.openOrder, native.orderId,
+                returned_contract, native, OrderState(status="PendingSubmit"))
+            asyncio.get_running_loop().call_later(2.1, ib.wrapper.orderStatus, native.orderId,
+                "Submitted", 0.0, float(native.totalQuantity), 0.0, native.permId, 0, 0.0, native.clientId, "")
+            return
         asyncio.get_running_loop().call_soon(ib.wrapper.openOrder, native.orderId,
             returned_contract, native, OrderState(status="Submitted"))
 
@@ -1006,6 +1017,12 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             return QualificationResult(binding.canonical_id, "EXACT", binding, contract, ())
         fills, fees = [], []
         for event in evidence:
+            frame = json.loads(event.raw_payload)
+            if frame.get("kind") == "openOrder" and frame["state"]["status"] == "PendingSubmit":
+                # A provisional callback alone still cannot prove acceptance.
+                with pytest.raises(BrokerContractError, match="needs reconciliation"):
+                    await adapter.decode_option_event(event, resolve)
+                continue
             fact = await adapter.decode_option_event(event, resolve)
             assert fact.session_key == "IBKR_PERM_ID"
             fills.extend(fact.executions)
