@@ -309,6 +309,8 @@ class IBAsyncClient:
         )
         self._executor_loop: asyncio.AbstractEventLoop | None = None
         self._connect_lock = asyncio.Lock()
+        self._dial_after = 0.0
+        self._dial_failures = 0
         self._cancel_session: IB | None = None
         self._cancel_sent: set[int] = set()
         self._connected = asyncio.Event()
@@ -543,6 +545,13 @@ class IBAsyncClient:
             if self._connected.is_set():
                 return
 
+            # Wait inside the shared lock. Account, quotes and history can
+            # all queue while a Gateway restarts, each with its own retry loop.
+            remaining = self._dial_after - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            if self._stop_event.is_set():
+                raise IBConnectionError("IB connection stopped")
             self._settings.validate()
             base_client_id = (
                 self._client_id
@@ -692,6 +701,8 @@ class IBAsyncClient:
                     self._ib = ib
                     self._loop = asyncio.get_running_loop()
                     self._upstream_lost = False
+                    self._dial_after = 0.0
+                    self._dial_failures = 0
                     self._connected.set()
                     self._connected_since = datetime.now(timezone.utc)
                     self._client_id = client_id
@@ -725,6 +736,8 @@ class IBAsyncClient:
                 if client_id_conflicted:
                     continue
 
+            self._dial_failures = min(self._dial_failures + 1, 5)
+            self._dial_after = time.monotonic() + min(0.5 * 2 ** (self._dial_failures - 1), 5.0)
             if last_exc is not None:
                 failure_ids = ", ".join(
                     f"{host}:{client_id}" for host, client_id in attempts

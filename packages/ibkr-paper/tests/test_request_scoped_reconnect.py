@@ -195,3 +195,15 @@ async def test_data_maintained_notice_keeps_current_healthy_session():
     state, payload = connection_notice.call_args.args
     assert state == 'restored' and payload['code'] == 1102
     client._ib = None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_consumers_share_gateway_backoff():
+    ib = N(connectAsync=AsyncMock(side_effect=ConnectionRefusedError()), disconnect=Mock())
+    client = IBAsyncClient(IBGatewaySettings(client_id=20))
+    client._ib_factory = lambda: ib
+    started = asyncio.get_running_loop().time()
+    results = await asyncio.gather(client.connect(), client.connect(), return_exceptions=True)
+    assert all(isinstance(exc, IBConnectionError) for exc in results)
+    assert asyncio.get_running_loop().time() - started >= 0.49
+    assert client._dial_failures == 2
