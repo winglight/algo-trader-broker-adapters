@@ -779,6 +779,11 @@ class IBOptionReads:
             # Bound the first pass without shortening execution or ordinary research reads.
             live_timeout = (min(1.25 if display_closed else 3, self._qualification_timeout)
                             if request.prefer_closed_reference else self._qualification_timeout)
+            # Scheduled live screening repairs missing strikes independently.
+            # A single absent BBO must not age the entire batch past the
+            # three-second book lifetime while waiting for qualification timeout.
+            if not closed and getattr(request, 'volume_optional', False):
+                live_timeout = min(live_timeout, 1.25)
             # Slow contracts must release their slot during the first display
             # pass so the remaining strikes can use the same bounded cohort.
             pending = start_reference_reads(self, ib, request, contracts, closed, deadline,
