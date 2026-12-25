@@ -368,6 +368,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         with pytest.raises(BrokerContractError, match='current exact native qualification'):
             adapter._option_bound_contracts(replace(request, bindings=(replace(bindings[0],metadata_version='changed'),bindings[1])))
         assert 'volume_optional' not in dataclass_to_payload(request)
+        expected_cancellations = [1000, 1001]
         if optional_volume:
             request = replace(request, volume_optional=True)
             assert option_from_payload(SnapshotRequest, dataclass_to_payload(request)) == request
@@ -375,6 +376,18 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
                            dict(prefer_closed_reference=True), dict(feed='IBKR_OPEN_INTEREST')):
                 with pytest.raises(BrokerContractError, match='Optional volume'):
                     replace(request, **change)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(adapter, '_qualification_timeout', 8.0)
+                original = ib.client.reqMktData
+                def sparse(req_id, contract, *args):
+                    if contract.conId != 1595:
+                        original(req_id, contract, *args)
+                scoped.setattr(ib.client, 'reqMktData', sparse)
+                async with asyncio.timeout(2):
+                    partial = await adapter.option_snapshot(request)
+                assert [q.canonical_id for q in partial.quotes] == [bindings[0].canonical_id]
+                assert tuple(partial.missing_contract_ids) == (bindings[1].canonical_id,)
+                expected_cancellations.extend([1002, 1003])
             async with asyncio.timeout(.6):
                 snapshot = await adapter.option_snapshot(request)
             assert all(q.oi == 100 and q.volume is None for q in snapshot.quotes)
@@ -405,7 +418,7 @@ async def read_flow(monkeypatch, *, scope=None, consume_account=None, consume_sn
         assert option_from_payload(type(snapshot), dataclass_to_payload(snapshot)) == snapshot
         if consume_snapshot is not None:
             await consume_snapshot(adapter, scope, contracts, bindings, snapshot)
-        assert canceled == [1000, 1001] and market_data(ib.wrapper) == {900: existing}
+        assert canceled == expected_cancellations and market_data(ib.wrapper) == {900: existing}
         assert find_ticker_request(ib.wrapper, existing, existing.contract) == 900
 
         delayed_greeks = False
