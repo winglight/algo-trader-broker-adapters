@@ -1099,16 +1099,25 @@ class IBAsyncClient:
         request: BrokerHistoricalNewsRequest,
     ) -> list[BrokerHistoricalNewsItem]:
         ib = await self.ensure_connected()
+        # Historical news uses a single cursor, not a bar range. IB ignores
+        # endDateTime when startDateTime is set. Read newest first from the
+        # exclusive upper bound and leave the raw tail for window checks.
         try:
             items = await ib.reqHistoricalNewsAsync(
                 request.contract_id,
                 "+".join(request.provider_codes),
-                _format_ib_content_datetime(request.start_at),
                 _format_ib_content_datetime(request.end_at),
-                request.limit,
+                "",
+                min(request.limit, 300),
             )
         except Exception as exc:
             raise _project_ib_content_error(exc, operation="historical_news") from exc
+        if items is None:
+            # ib_async returns None when its internal timeout expires.
+            raise IBScreenerError("IB historical news timed out", code="screener_news_timeout")
+        if any(not str(getattr(item, key, "") or "").strip()
+               for item in items for key in ("articleId", "providerCode")):
+            raise IBScreenerError("Incomplete IB news identity", code="screener_news_payload_invalid")
         return [
             BrokerHistoricalNewsItem(
                 article_id=str(getattr(item, "articleId", "") or "").strip(),
@@ -1116,9 +1125,7 @@ class IBAsyncClient:
                 published_at=_parse_ib_content_datetime(getattr(item, "time", None)),
                 headline=str(getattr(item, "headline", "") or "").strip() or None,
             )
-            for item in items or ()
-            if str(getattr(item, "articleId", "") or "").strip()
-            and str(getattr(item, "providerCode", "") or "").strip()
+            for item in items
         ]
 
     async def request_fundamental_report(
@@ -5116,7 +5123,11 @@ _SCANNER_SUBSCRIPTION_KEYS = {
 
 def _format_ib_content_datetime(value: datetime) -> str:
     normalized = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    return normalized.strftime("%Y%m%d %H:%M:%S UTC")
+    # The news cursor has second precision. Keep the last fractional
+    # second in the response so the caller can apply its exact cutoff.
+    if normalized.microsecond:
+        normalized += timedelta(seconds=1)
+    return normalized.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _parse_ib_content_datetime(value: Any) -> datetime:
