@@ -1119,9 +1119,16 @@ class IBAsyncClient:
         # Historical news uses a single cursor, not a bar range. IB ignores
         # endDateTime when startDateTime is set. Read newest first from the
         # exclusive upper bound and leave the raw tail for window checks.
+        end = _parse_ib_content_datetime(request.end_at)
+        current = 0 <= (datetime.now(timezone.utc) - end).total_seconds() < 5
+        # Try IB's undated first page on alternating half-open probes.
+        # Never send a second request, move a historical window or reuse a
+        # preference across sockets. Require the entire page to fit the cursor.
+        switch = reads.recovery_probe and reads.timeouts % 2 == 0
+        latest = current and (reads.prefer_latest != switch)
         items = await reads.fetch(
             ib, request.contract_id, "+".join(request.provider_codes),
-            _format_ib_content_datetime(request.end_at), "", min(request.limit, 300),
+            "" if latest else _format_ib_content_datetime(end), "", min(request.limit, 300),
         )
         if (self._historical_news is not reads or getattr(self, "_ib", None) is not connection
                 or getattr(self, "_connected_since", None) != session[1] or getattr(self, "_upstream_lost", False)):
@@ -1129,7 +1136,7 @@ class IBAsyncClient:
         if any(not str(getattr(item, key, "") or "").strip()
                for item in items for key in ("articleId", "providerCode")):
             raise IBScreenerError("Incomplete IB news identity", code="screener_news_payload_invalid")
-        return [
+        page = [
             BrokerHistoricalNewsItem(
                 article_id=str(getattr(item, "articleId", "") or "").strip(),
                 provider_code=str(getattr(item, "providerCode", "") or "").strip().upper(),
@@ -1138,6 +1145,12 @@ class IBAsyncClient:
             )
             for item in items
         ]
+        if latest and any(item.published_at >= end for item in page):
+            reads.prefer_latest = False
+            raise IBScreenerError("IB news crossed request cutoff", code="screener_news_payload_invalid")
+        if current:
+            reads.prefer_latest = latest
+        return page
 
     async def request_fundamental_report(
         self,

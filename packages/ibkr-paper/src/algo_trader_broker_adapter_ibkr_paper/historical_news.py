@@ -1,6 +1,7 @@
 """Bound historical headline requests on a single connected IB socket."""
 
 import asyncio
+import logging
 from time import monotonic
 
 from .exceptions import IBScreenerError
@@ -11,6 +12,7 @@ from .news_article import _failure
 # context checks and optional article bodies. ib_async's default is 60s.
 HEADLINE_TIMEOUT = 6.0
 PROVIDER_TIMEOUT = 3.0
+LOGGER = logging.getLogger(__name__)
 
 
 def _refused(code, message):
@@ -77,9 +79,40 @@ class HistoricalNewsReads:
         self._timeouts = 0
         self._retry_at = 0.0
         self._probing = False
+        self._recent: dict[int, tuple[float, int]] = {}
+        self._yield_until = 0.0
+        self._suppressed = 0
+        self.prefer_latest = False
+
+    @property
+    def recovery_probe(self) -> bool:
+        return self._retry_at > 0
+
+    @property
+    def timeouts(self) -> int:
+        return self._timeouts
+
+    def _defer(self, contract_id, now):
+        # Track actual requests only. A fixed 60s polling order should not let
+        # the same contract take every probe after a long shared cooldown.
+        last_try = self._recent.get(contract_id, (0, 0))[1]
+        self._recent[contract_id] = (now, last_try)
+        if self._probing or now < self._retry_at:
+            return True
+        self._recent = {key: value for key, value in self._recent.items() if now - value[0] <= 90}
+        if any(attempt < last_try for _, attempt in self._recent.values()):
+            # Allow the other live channels one sweep, but never wait for a
+            # vanished caller indefinitely. No background reads or replays.
+            if not self._yield_until:
+                self._yield_until = now + 20
+            return now < self._yield_until
+        return False
 
     async def fetch(self, ib, *args):
-        if self._probing or monotonic() < self._retry_at:
+        started = monotonic()
+        contract_id = args[0]
+        if self.recovery_probe and self._defer(contract_id, started):
+            self._suppressed += 1
             raise IBScreenerError("IB historical news is cooling down", code="screener_news_cooldown")
         # Reject excess work rather than queueing requests beyond Market's
         # deadline. After repeated timeouts only one new probe may be sent.
@@ -93,9 +126,18 @@ class HistoricalNewsReads:
                 if result is None:
                     raise TimeoutError
             except TimeoutError as exc:
-                self._timeouts = min(4, self._timeouts + 1)
+                now = monotonic()
+                self._timeouts += 1
+                self._recent[contract_id] = (now, self._timeouts)
                 if self._timeouts >= 2:
-                    self._retry_at = monotonic() + 30 * 2 ** (self._timeouts - 2)
+                    delay = 30 * 2 ** min(2, self._timeouts - 2)
+                    self._retry_at = now + delay
+                    self._yield_until = 0.0
+                    LOGGER.warning(
+                        "IB historical news cooldown timeouts=%d retry_seconds=%d elapsed_ms=%d suppressed=%d cursor=%s",
+                        self._timeouts, delay, round((now - started) * 1000), self._suppressed,
+                        "latest" if len(args) >= 4 and args[2:4] == ("", "") else "dated",
+                    )
                 raise IBScreenerError("IB historical news timed out", code="screener_news_timeout") from exc
             except Exception as exc:
                 code = getattr(exc, "errorCode", None) or getattr(exc, "code", None)
@@ -104,6 +146,13 @@ class HistoricalNewsReads:
                 self._probing = False
             if isinstance(result, IBScreenerError):
                 raise result
+            if self.recovery_probe:
+                LOGGER.info(
+                    "IB historical news recovered timeouts=%d elapsed_ms=%d rows=%d suppressed=%d",
+                    self._timeouts, round((monotonic() - started) * 1000), len(result), self._suppressed,
+                )
             self._timeouts = 0
             self._retry_at = 0.0
+            self._recent.clear()
+            self._suppressed = 0
             return result
