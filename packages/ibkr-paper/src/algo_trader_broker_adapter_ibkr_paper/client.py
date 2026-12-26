@@ -240,7 +240,7 @@ def _ib_with_stop_session_readback() -> IB:
     def receive_open_order(order_id, contract, order, state):
         # ib_async only refreshes selected fields on an existing trade.
         # Use the incoming native flag, including when IB rejects an amendment.
-        if contract.secType == "FUT" and order.orderType == "STP" and not order.whatIf:
+        if contract.secType in {"STK", "FUT"} and order.orderType == "STP" and not order.whatIf:
             key = wrapper.orderKey(order.clientId, order.orderId, order.permId)
             trade = wrapper.trades.get(key)
             if trade is not None:

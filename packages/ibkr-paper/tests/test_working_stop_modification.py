@@ -66,9 +66,10 @@ async def test_new_futures_closing_stop_passes_eth_to_native_order():
     assert placed.tif == "GTC"
 
 
-def test_native_open_order_refreshes_cached_futures_stop_session():
+@pytest.mark.parametrize("asset,symbol", [("FUT", "MNQ"), ("STK", "QQQ")])
+def test_native_open_order_refreshes_cached_stop_session(asset, symbol):
     ib = _ib_with_stop_session_readback()
-    contract = Contract(conId=11, secType="FUT", symbol="MNQ")
+    contract = Contract(conId=11, secType=asset, symbol=symbol)
     state = OrderState(status="PreSubmitted")
     for outside_rth in (False, True, False):
         order = StopOrder("BUY", 2, 105, orderId=89, clientId=40, permId=42, outsideRth=outside_rth)
@@ -182,3 +183,21 @@ async def test_stock_open_close_wire_presence_survives_decoder_defaults(wire):
     assert native["openClose"] == (wire or "O")
     assert native["openClosePresent"] is (wire is not None)
     assert native.get("reportedOpenClose") == wire
+
+
+@pytest.mark.asyncio
+async def test_stock_closing_stop_requests_outside_rth_on_native_order():
+    from algo_trader_broker_sdk import StockOrderRequest
+
+    adapter = object.__new__(IBKRPaperAdapter)
+    adapter._client = SimpleNamespace(place_stock_order=AsyncMock(return_value=SimpleNamespace(
+        order_id=89, perm_id="42", status="PreSubmitted", filled=0, remaining=100,
+        avg_fill_price=None, contract={"conId": 11},
+    )))
+    await adapter.place_stock_order(StockOrderRequest(
+        symbol="QQQ", side="BUY", quantity=100, order_type="STP", stop_price=680.49,
+        contract_id=11, account="DU1", position_effect="CLOSE", tif="GTC", outside_rth=True,
+    ))
+    contract, native = adapter._client.place_stock_order.await_args.args[0].build()
+    assert contract.conId == 11 and native.outsideRth is True
+    assert (native.orderType, native.openClose, native.tif, str(native.auxPrice)) == ("STP", "C", "GTC", "680.49")
