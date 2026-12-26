@@ -246,11 +246,16 @@ def _ib_with_stop_session_readback() -> IB:
             if trade is not None:
                 trade.order.outsideRth = order.outsideRth
         if contract.secType == "STK" and not order.whatIf:
-            retain_early_presence(order)
+            open_close_present = retain_early_presence(order)
             key = wrapper.orderKey(order.clientId, order.orderId, order.permId)
             trade = wrapper.trades.get(key)
             if trade is not None:
                 _remember_native_early(trade, order)
+            result = open_order(order_id, contract, order, state)
+            trade = wrapper.trades.get(key)
+            if trade is not None and order.orderType == "STP":
+                trade._ati_stop_open_close = (open_close_present, order.openClose)
+            return result
         return open_order(order_id, contract, order, state)
 
     def receive_completed_order(contract, order, state):
@@ -2597,8 +2602,16 @@ class IBAsyncClient:
         # Connection establishment may retry reads. Once native submission is
         # attempted, a reconnect must never repeat the order side effect.
         ib = await self.ensure_connected()
+        # A replayed IB stock order can carry the default O. Copy its native
+        # fields for modification, but keep the caller's reduction obligation.
+        requested_close = contract.secType == "STK" and order.openClose == "C"
+        stock_stop = None
         if order.orderId and order.orderType in {"STP", "STP LMT"}:
+            if requested_close:
+                stock_stop = order
             order = await self._copy_working_stop(ib, contract, order)
+            if stock_stop is not None and order.openClose != "C" and submission_gate is None:
+                raise IBOrderError("A stock stop with ambiguous openClose requires guarded authorization")
         if order.orderId and order.orderType == "LMT" and order.openClose == "O":
             contract, order = await self._copy_working_entry_limit(ib, contract, order)
         early_fields = explicit_early_fields(order)
@@ -2608,7 +2621,7 @@ class IBAsyncClient:
             self._install_order_listeners(ib)
         if self._account_update_handler is not None:
             self._install_account_listeners(ib)
-        reducing_stock = contract.secType == "STK" and order.openClose == "C"
+        reducing_stock = requested_close or (contract.secType == "STK" and order.openClose == "C")
         if reducing_stock:
             from .cash_control import check_close_inventory, validate_close
             exact = await validate_close(ib, contract, order)
@@ -2620,6 +2633,14 @@ class IBAsyncClient:
             if reducing_stock:
                 try:
                     check_close_inventory(ib, exact, order)
+                    if stock_stop is not None:
+                        # No network read here. Recheck the current callback cache
+                        # after the asynchronous guard and before consuming it.
+                        current = await self._copy_working_stop(ib, contract, stock_stop)
+                        if (not order.permId or current.permId != order.permId
+                                or current.clientId != order.clientId or order.clientId != ib.client.clientId
+                                or current.openClose != order.openClose):
+                            raise IBOrderError("Working stock stop changed during authorization")
                 except BaseException:
                     submission_gate.cancel()
                     raise
@@ -2663,6 +2684,16 @@ class IBAsyncClient:
                     or (requested.account and existing.account != requested.account)
                     or trade.orderStatus.status not in {"Submitted", "PreSubmitted"}):
                 raise IBOrderError("Working stop is absent from the current IB session cache")
+            if contract.secType == "STK" and requested.openClose == "C" and existing.openClose != "C":
+                # openClose=O can be the stock callback default. Even a guarded
+                # replay must remain a price-only tightening at the last read.
+                if not (existing.openClose == "O" and existing.orderType == "STP"
+                        and existing.totalQuantity == requested.totalQuantity
+                        and trade.orderStatus.filled == 0 and trade.orderStatus.remaining == requested.totalQuantity
+                        and math.isfinite(existing.auxPrice) and math.isfinite(requested.auxPrice)
+                        and ((existing.action == "BUY" and 0 < requested.auxPrice < existing.auxPrice)
+                             or (existing.action == "SELL" and 0 < existing.auxPrice < requested.auxPrice))):
+                    raise IBOrderError("Working stock stop no longer permits tightening")
             modified = copy.copy(existing)
             modified.auxPrice = requested.auxPrice
             modified.totalQuantity = requested.totalQuantity
@@ -3899,6 +3930,11 @@ def _trade_to_update(
     )
 
     native_order = _order_to_dict(order)
+    presence, value = getattr(trade, "_ati_stop_open_close", (None, None))
+    if presence is not None and contract.secType == "STK" and order.orderType == "STP":
+        native_order["openClosePresent"] = presence
+        if presence:
+            native_order["reportedOpenClose"] = value
     for name in native_early_fields(order):
         native_order.pop(name, None)
     native_order.update(confirmed_early)

@@ -102,3 +102,78 @@ async def test_entry_limit_amends_only_price_on_the_exact_working_order():
     trade.orderStatus.status = "Filled"
     with pytest.raises(IBOrderError):
         await adapter._copy_working_entry_limit(ib, contract, request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "flat", "other_client", "replaced", "tightened", "filled", "unguarded"])
+async def test_stock_close_rechecks_inventory_despite_replayed_default_open_flag(change):
+    from algo_trader_broker_sdk.submission_gate import SubmissionGate
+    from algo_trader_broker_sdk import StockOrderRequest, BrokerContractError
+
+    adapter = object.__new__(IBKRPaperAdapter)
+    client = adapter._client = object.__new__(IBAsyncClient)
+    contract = Contract(conId=11, secType="STK", symbol="QQQ", currency="USD")
+    reference = "stp-" + "a" * 32
+    existing = StopOrder("BUY", 100, 680.49, orderId=89, clientId=40, permId=42,
+                         account="DU1", orderRef=reference, tif="GTC", triggerMethod=4)
+    assert existing.openClose == "O"
+    trade = SimpleNamespace(contract=contract, order=existing, orderStatus=SimpleNamespace(status="PreSubmitted", filled=0, remaining=100))
+    position = dict(quantity="-100", contract=dict(conId=11, secType="STK", symbol="QQQ", currency="USD"))
+    ib = SimpleNamespace(openTrades=lambda: [trade], client=SimpleNamespace(clientId=40),
+        isConnected=lambda: True, reqContractDetailsAsync=AsyncMock(return_value=[SimpleNamespace(contract=contract)]),
+        ati_positions=SimpleNamespace(snapshot=lambda account: dict(complete=True, positions=[position])))
+    client.ensure_connected = AsyncMock(return_value=ib)
+    client._trade_update_handler = client._account_update_handler = None
+    client._place_order_async = AsyncMock(return_value=SimpleNamespace(order_id=89, perm_id="42",
+        status="PreSubmitted", filled=0, remaining=100, avg_fill_price=None, contract={"conId": 11}))
+
+    async def authorize():
+        if change == "flat":
+            position["quantity"] = "0"
+        elif change == "other_client":
+            ib.client.clientId = 41
+        elif change == "replaced":
+            existing.permId = 43
+        elif change == "tightened":
+            existing.auxPrice = 680.15
+        elif change == "filled":
+            trade.orderStatus.filled = 1
+
+    gate = SubmissionGate(authorize, lambda: None)
+    request = StockOrderRequest(symbol="QQQ", side="BUY", quantity=100, order_type="STP", stop_price=680.25,
+        contract_id=11, account="DU1", position_effect="CLOSE", tif="GTC",
+        adapter_order_id="89", client_order_id=reference)
+    if change == "none":
+        await adapter.place_stock_order_guarded(request, gate)
+        assert gate.consumed
+        client._place_order_async.assert_awaited_once()
+        amended = client._place_order_async.await_args.args[2]
+        assert (amended.auxPrice, amended.totalQuantity, amended.openClose) == (680.25, 100, "O")
+        assert (amended.orderId, amended.permId, amended.triggerMethod) == (89, 42, 4)
+        assert float(existing.auxPrice) == 680.49
+    else:
+        with pytest.raises((BrokerContractError, IBOrderError), match="Cash close exceeds|Working stock stop|requires guarded"):
+            await adapter.place_stock_order_guarded(request, None if change == "unguarded" else gate)
+        assert not gate.consumed
+        client._place_order_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire", [None, "O", "C"])
+async def test_stock_open_close_wire_presence_survives_decoder_defaults(wire):
+    from ib_async._pb.OpenOrder_pb2 import OpenOrder
+    from algo_trader_broker_adapter_ibkr_paper.client import _trade_to_update
+
+    ib = _ib_with_stop_session_readback()
+    opened = OpenOrder(orderId=89)
+    opened.contract.symbol, opened.contract.secType = "QQQ", "STK"
+    opened.order.orderType, opened.order.permId, opened.order.clientId = "STP", 42, 40
+    opened.orderState.status = "PreSubmitted"
+    if wire:
+        opened.order.openClose = wire
+    ib.client.decoder.processProtoBuf(5, opened.SerializeToString())
+    trade = ib.wrapper.permId2Trade[42]
+    native = _trade_to_update(trade, "callback_cache.open_orders").message["order"]
+    assert native["openClose"] == (wire or "O")
+    assert native["openClosePresent"] is (wire is not None)
+    assert native.get("reportedOpenClose") == wire

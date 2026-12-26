@@ -41,7 +41,7 @@ def track_early_reply_presence(client):
     def track(handler):
         def receive(frame):
             nonlocal present
-            present = {name for name in EARLY_FIELDS if frame.order.HasField(name)}
+            present = {name for name in (*EARLY_FIELDS, "openClose") if frame.order.HasField(name)}
             try:
                 handler(frame)
             finally:
@@ -61,6 +61,9 @@ def track_early_reply_presence(client):
             for name in EARLY_FIELDS:
                 if name not in present:
                     setattr(order, name, None)
+            # ib_async defaults omitted openClose to O. Preserve presence
+            # separately without rewriting the native working order.
+            return "openClose" in present
 
     return retain_presence
 
