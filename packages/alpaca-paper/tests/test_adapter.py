@@ -108,7 +108,7 @@ class FakeBackend:
         return request
 
     def make_timeframe(self, bar_size):
-        return bar_size if bar_size in {"1 min", "5 mins"} else None
+        return bar_size if bar_size in {"1 min", "5 mins", "1 day"} else None
 
     async def submit_order(self, request):
         self.calls.append(("submit_order", request))
@@ -469,6 +469,22 @@ async def test_quote_freshness_is_independent_of_latest_trade_and_price_bands_ar
     assert details[0]['priceIncrements'] == [
         {'lowEdge': '0', 'increment': '0.0001'}, {'lowEdge': '1', 'increment': '0.01'},
     ]
+
+
+@pytest.mark.asyncio
+async def test_regular_history_keeps_daily_session_labels_only_for_daily_bars() -> None:
+    adapter, backend = await connected()
+    contract = {"symbol": "AAPL", "secType": "STK", "currency": "USD"}
+    original = backend.get_bars
+
+    async def midnight(*args, **kwargs):
+        bars = await original(*args, **kwargs)
+        return [dict(bar, timestamp="2026-07-15T04:00:00Z") for bar in bars]
+
+    backend.get_bars = midnight
+    daily = await adapter.get_historical_data(contract, bar_size="1 day", use_rth=True)
+    assert daily[0].time == datetime(2026, 7, 15, 4, tzinfo=UTC)
+    assert await adapter.get_historical_data(contract, bar_size="5 mins", use_rth=True) == []
 
 
 @pytest.mark.asyncio

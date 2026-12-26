@@ -875,7 +875,9 @@ class AlpacaPaperAdapter(AlpacaOptionReads):
             end=end,
         )
         mapped = [map_bar(item) for item in bars]
-        if not use_rth:
+        # Native daily timestamps label a session (midnight Eastern). Only
+        # intraday bar starts can be filtered against the 09:30–16:00 clock.
+        if not use_rth or " ".join(bar_size.lower().split()) == "1 day":
             return mapped
         from datetime import time
         from zoneinfo import ZoneInfo
