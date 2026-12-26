@@ -19,6 +19,8 @@ from algo_trader_broker_sdk import (
     BrokerFundamentalReport,
     BrokerHistoricalNewsItem,
     BrokerHistoricalNewsRequest,
+    BrokerNewsArticle,
+    BrokerNewsArticleRequest,
     BrokerNewsProvider,
     BrokerAdapterManifest,
     BrokerCapabilities,
@@ -717,6 +719,9 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
 
     async def request_news_providers(self) -> list[BrokerNewsProvider]:
         return await self._client.request_news_providers()
+
+    async def request_news_article(self, request: BrokerNewsArticleRequest) -> BrokerNewsArticle:
+        return await self._client.request_news_article(request)
 
     async def request_historical_news(
         self,

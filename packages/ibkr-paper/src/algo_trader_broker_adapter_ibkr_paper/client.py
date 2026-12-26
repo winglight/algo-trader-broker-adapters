@@ -49,6 +49,8 @@ from algo_trader_broker_sdk import (
     BrokerFundamentalReport,
     BrokerHistoricalNewsItem,
     BrokerHistoricalNewsRequest,
+    BrokerNewsArticle,
+    BrokerNewsArticleRequest,
     BrokerNewsProvider,
     ScreenerDiscoveryRequest,
     ScreenerSnapshot,
@@ -1093,6 +1095,11 @@ class IBAsyncClient:
             for item in providers or ()
             if str(getattr(item, "code", "") or "").strip()
         ]
+
+    async def request_news_article(self, request: BrokerNewsArticleRequest) -> BrokerNewsArticle:
+        from .news_article import read_article
+
+        return await read_article(await self.ensure_connected(), request)
 
     async def request_historical_news(
         self,
