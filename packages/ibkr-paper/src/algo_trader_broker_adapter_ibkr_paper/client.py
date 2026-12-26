@@ -4416,6 +4416,12 @@ def _shutdown_executor_loop(client: "IBAsyncClient") -> None:
 def _safe_get(obj: Any, attr: str) -> Any:
     if obj is None:
         return None
+    if attr == "commission":
+        # IB API 3.1 deprecates reading CommissionReport.commission.
+        # A reported zero is authoritative, even for a mixed-version payload.
+        amount = obj.get("commissionAndFees") if isinstance(obj, Mapping) else getattr(obj, "commissionAndFees", None)
+        if amount is not None:
+            return amount
     if isinstance(obj, Mapping):
         return obj.get(attr)
     return getattr(obj, attr, None)
