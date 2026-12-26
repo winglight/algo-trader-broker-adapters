@@ -33,6 +33,7 @@ from .logging_policy import install_native_logging, mark_expected_scanner_cancel
 
 from .settings import IBGatewaySettings, native_account_is_exact
 from .exceptions import IBConnectionError, IBMarketDataError, IBOrderError, IBScreenerError
+from .historical_news import HistoricalNewsReads, PROVIDER_TIMEOUT
 from .market_data import (
     DOMLevel,
     DOMSnapshot,
@@ -309,6 +310,7 @@ class IBAsyncClient:
         self._ib_factory = ib_factory or _ib_with_stop_session_readback
         self._call_runner = call_runner
         self._ib: IB | None = None
+        self._historical_news: HistoricalNewsReads | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sync_executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1,
@@ -1084,7 +1086,10 @@ class IBAsyncClient:
     async def request_news_providers(self) -> list[BrokerNewsProvider]:
         ib = await self.ensure_connected()
         try:
-            providers = await ib.reqNewsProvidersAsync()
+            async with asyncio.timeout(PROVIDER_TIMEOUT):
+                providers = await ib.reqNewsProvidersAsync()
+        except TimeoutError as exc:
+            raise IBScreenerError("IB news providers timed out", code="screener_news_timeout") from exc
         except Exception as exc:
             raise _project_ib_content_error(exc, operation="news_providers") from exc
         return [
@@ -1106,22 +1111,21 @@ class IBAsyncClient:
         request: BrokerHistoricalNewsRequest,
     ) -> list[BrokerHistoricalNewsItem]:
         ib = await self.ensure_connected()
+        connection = getattr(self, "_ib", None)
+        session = (id(ib), getattr(self, "_connected_since", None))
+        reads = getattr(self, "_historical_news", None)
+        if reads is None or reads.session != session:
+            reads = self._historical_news = HistoricalNewsReads(session)
         # Historical news uses a single cursor, not a bar range. IB ignores
         # endDateTime when startDateTime is set. Read newest first from the
         # exclusive upper bound and leave the raw tail for window checks.
-        try:
-            items = await ib.reqHistoricalNewsAsync(
-                request.contract_id,
-                "+".join(request.provider_codes),
-                _format_ib_content_datetime(request.end_at),
-                "",
-                min(request.limit, 300),
-            )
-        except Exception as exc:
-            raise _project_ib_content_error(exc, operation="historical_news") from exc
-        if items is None:
-            # ib_async returns None when its internal timeout expires.
-            raise IBScreenerError("IB historical news timed out", code="screener_news_timeout")
+        items = await reads.fetch(
+            ib, request.contract_id, "+".join(request.provider_codes),
+            _format_ib_content_datetime(request.end_at), "", min(request.limit, 300),
+        )
+        if (self._historical_news is not reads or getattr(self, "_ib", None) is not connection
+                or getattr(self, "_connected_since", None) != session[1] or getattr(self, "_upstream_lost", False)):
+            raise IBScreenerError("IB news connection changed", code="screener_news_connection_changed")
         if any(not str(getattr(item, key, "") or "").strip()
                for item in items for key in ("articleId", "providerCode")):
             raise IBScreenerError("Incomplete IB news identity", code="screener_news_payload_invalid")
@@ -5166,7 +5170,9 @@ def _project_ib_content_error(exc: Exception, *, operation: str) -> IBScreenerEr
     )
     message = str(exc)
     lowered = message.lower()
-    if code == 10358 or ("fundamental" in lowered and "not allowed" in lowered):
+    if operation == "news_providers" and code == _COMPETING_LIVE_SESSION_ERROR_CODE:
+        stable_code = "screener_market_data_competing_session"
+    elif code == 10358 or ("fundamental" in lowered and "not allowed" in lowered):
         stable_code = "screener_fundamental_permission_denied"
     elif "news" in lowered and ("not allowed" in lowered or "permission" in lowered):
         stable_code = "screener_news_permission_denied"

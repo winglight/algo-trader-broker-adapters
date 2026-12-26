@@ -1,16 +1,18 @@
 """Exercise native chain I/O overlap without an IB connection."""
 import asyncio
+from copy import copy
 from dataclasses import asdict, replace
 from itertools import count
 from types import SimpleNamespace
 
 import pytest
-from ib_async import IB, Option
+from ib_async import IB, ContractDetails, Option, OptionChain, Stock
 
-from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter
+from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter, options_reads
 from algo_trader_broker_adapter_ibkr_paper.options_history import session_bars
+from algo_trader_broker_sdk import BrokerConnectionError, BrokerContractError
 from algo_trader_broker_sdk.options import (
-    BrokerOptionBinding, OptionContractQuery, OptionHistoryRequest, OptionScope, timestamp,
+    BrokerOptionBinding, OptionContractQuery, OptionHistoryRequest, OptionScope, OptionVerifiedAccount, timestamp,
 )
 from ._native_fixture import requests, settle_request
 
@@ -136,7 +138,6 @@ async def test_volume_slots_bound_parallel_requests_and_preserve_tick_pacing(mon
 
 @pytest.mark.asyncio
 async def test_completed_session_volume_timeout_cancels_the_native_bar_request(monkeypatch):
-    from algo_trader_broker_sdk import BrokerConnectionError
     from algo_trader_broker_adapter_ibkr_paper import options_history
 
     ib, adapter = IB(), IBKRPaperAdapter({})
@@ -353,3 +354,142 @@ async def test_large_or_unbounded_listing_timeout_never_reports_a_partial_page(m
     monkeypatch.setattr(adapter, '_details', details)
     with pytest.raises(TimeoutError):
         await adapter.list_option_contracts(centered_query(**options))
+
+
+def full_catalog(monkeypatch):
+    ib = IB()
+    monkeypatch.setattr(ib, 'isConnected', lambda: True)
+    monkeypatch.setattr(ib, 'managedAccounts', lambda: ['DU-OPTIONS-FIXTURE'])
+
+    async def on_connection(read):
+        return await read(ib)
+
+    async def parameters(*args):
+        return [OptionChain('SMART', '100', 'NVDA', '100', {'20991218'}, {500.})]
+
+    async def stock(instrument):
+        assert instrument.secType == 'STK'
+        return [ContractDetails(contract=Stock('NVDA', 'SMART', 'USD', conId=100))]
+
+    monkeypatch.setattr(ib, 'reqSecDefOptParamsAsync', parameters)
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', stock)
+    client = SimpleNamespace(connection_state_snapshot=lambda: dict(connected=True, connected_since=1),
+                             read_options=on_connection)
+    adapter = IBKRPaperAdapter({}, client=client)
+    adapter.bind_option_account(OptionVerifiedAccount(SCOPE, 'IBKR', 'DU-OPTIONS-FIXTURE'))
+    query = centered_query('NVDA', strike_min=None, strike_max=None, strike_center=None, limit=1)
+    return ib, adapter, query
+
+
+def expiry_rows():
+    return [ContractDetails(contract=Option('NVDA', '20991218', 500, side, 'SMART', multiplier='100',
+                currency='USD', tradingClass='NVDA', conId=number, localSymbol=f'NVDA  991218{side}00500000'),
+                underConId=100, underSymbol='NVDA', underSecType='STK', validExchanges='SMART', minTick=.01)
+            for number, side in enumerate(('C', 'P'), 1)]
+
+
+@pytest.mark.asyncio
+async def test_full_expiry_owns_a_bounded_budget_and_shares_only_a_completed_result(monkeypatch):
+    ib, adapter, query = full_catalog(monkeypatch)
+    assert adapter._qualification_timeout < options_reads.NATIVE_EXPIRY_LISTING_TIMEOUT < 20
+    await adapter.list_option_contracts(replace(query, expirations_only=True))
+    adapter._qualification_timeout = .002
+    calls = []
+
+    async def slow(instrument):
+        calls.append(instrument)
+        await asyncio.sleep(.02)
+        # A different request with identical economics is not this request.
+        ib.errorEvent.emit(22, 10197, 'unrelated live data', copy(instrument))
+        return expiry_rows()
+
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', slow)
+    first, duplicate = await asyncio.gather(*(adapter.list_option_contracts(query) for _ in range(2)))
+    assert len(calls) == 1 and first.contracts == duplicate.contracts
+    last = await adapter.list_option_contracts(replace(query, cursor=first.next_cursor))
+    assert not first.complete and last.complete
+    assert first.observed_at == last.observed_at == duplicate.observed_at
+    assert [row.key.right for row in first.contracts + last.contracts] == ['C', 'P']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage,kind', [
+    ('OPTION_UNDERLYING', TimeoutError), ('OPTION_PARAMETERS', ConnectionError),
+    ('OPTION_EXPIRY_QUEUE', TimeoutError), ('OPTION_EXPIRY_LISTING', TimeoutError),
+    ('OPTION_EXPIRY_LISTING', ConnectionError), ('OPTION_CONNECTION', ConnectionError),
+])
+async def test_catalog_failure_preserves_stage_and_redacts_native_content(monkeypatch, caplog, stage, kind):
+    ib, adapter, query = full_catalog(monkeypatch)
+    listeners = len(ib.errorEvent)
+
+    async def fail(*args):
+        if stage == 'OPTION_EXPIRY_LISTING' and kind is TimeoutError:
+            await asyncio.Future()
+        raise kind('private-native-body')
+
+    if stage in ('OPTION_UNDERLYING', 'OPTION_PARAMETERS'):
+        query = replace(query, expirations_only=True)
+        monkeypatch.setattr(ib, 'reqContractDetailsAsync' if stage == 'OPTION_UNDERLYING'
+                            else 'reqSecDefOptParamsAsync', fail)
+    elif stage == 'OPTION_CONNECTION':
+        monkeypatch.setattr(adapter._client, 'read_options', fail)
+    else:
+        await adapter.list_option_contracts(replace(query, expirations_only=True))
+        monkeypatch.setattr(options_reads, 'NATIVE_EXPIRY_LISTING_TIMEOUT', .02)
+        if stage == 'OPTION_EXPIRY_QUEUE':
+            monkeypatch.setattr(adapter, '_option_contract_detail_slots', asyncio.Semaphore(0))
+        else:
+            monkeypatch.setattr(ib, 'reqContractDetailsAsync', fail)
+    with pytest.raises(BrokerConnectionError) as caught:
+        await asyncio.wait_for(adapter.list_option_contracts(query), 1)
+    details = caught.value.details
+    assert details['resource_kind'] == 'OPTION_CONTRACTS' and details['operation'] == stage
+    assert details['expiry'] == query.expiry_from and details['error_type'] == kind.__name__
+    assert stage in caplog.text and 'expiry=2099-12-18' in caplog.text
+    assert not any(secret in (caplog.text + str(caught.value.to_payload()))
+                   for secret in ('private-native-body', 'DU-OPTIONS-FIXTURE', SCOPE.execution_target))
+    assert not adapter._option_expiry_listings and not adapter._option_expiry_pages
+    assert not adapter._option_catalog and len(ib.errorEvent) == listeners
+    if stage == 'OPTION_EXPIRY_QUEUE':
+        assert details['native_ms'] == 0
+
+
+@pytest.mark.asyncio
+async def test_real_native_refusal_after_first_row_does_not_publish_a_partial_page(monkeypatch):
+    ib, adapter, query = full_catalog(monkeypatch)
+    await adapter.list_option_contracts(replace(query, expirations_only=True))
+    listeners = len(ib.errorEvent)
+
+    def refuse(req_id, instrument):
+        ib.wrapper.contractDetails(req_id, expiry_rows()[0])
+        ib.wrapper.error(req_id, 10197, 'request rejected', '')
+
+    monkeypatch.setattr(ib, 'RaiseRequestErrors', False)
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', IB.reqContractDetailsAsync.__get__(ib))
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 101)
+    monkeypatch.setattr(ib.client, 'reqContractDetails', refuse)
+    with pytest.raises(BrokerContractError, match='listing was refused'):
+        await adapter.list_option_contracts(query)
+    assert not adapter._option_expiry_listings and not adapter._option_expiry_pages
+    assert not adapter._option_catalog and len(ib.errorEvent) == listeners
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['changed', 'cancelled'])
+async def test_lost_binding_or_cancelled_read_cannot_populate_a_catalog(monkeypatch, failure):
+    ib, adapter, query = full_catalog(monkeypatch)
+    await adapter.list_option_contracts(replace(query, expirations_only=True))
+    listeners = len(ib.errorEvent)
+
+    async def incomplete(instrument):
+        if failure == 'changed':
+            adapter._option_connection = 2
+        else:
+            raise asyncio.CancelledError
+        return expiry_rows()[:1]
+
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', incomplete)
+    with pytest.raises(asyncio.CancelledError if failure == 'cancelled' else BrokerContractError):
+        await adapter.list_option_contracts(query)
+    assert not adapter._option_expiry_listings and not adapter._option_expiry_pages
+    assert not adapter._option_catalog and len(ib.errorEvent) == listeners

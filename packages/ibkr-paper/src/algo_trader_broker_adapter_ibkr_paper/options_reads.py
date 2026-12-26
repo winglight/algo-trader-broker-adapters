@@ -42,6 +42,9 @@ WORKBENCH_SPECULATIVE_STRIKES = 16
 OPTION_PARAMETERS_TTL = 60
 WORKBENCH_PARAMETERS_TTL = 300
 NATIVE_EXPIRY_LISTING_TTL = 90
+# A wildcard request streams both ladders through contractDetailsEnd. Bound
+# the lock, local slots and native I/O together below Market's 20s read limit.
+NATIVE_EXPIRY_LISTING_TIMEOUT = 15.0
 # Native OPT/BAG support is selected by exact standard contract metadata.
 # Software support does not attest account approval or guarantee acceptance.
 # Penny prices: https://listingcenter.nasdaq.com/RuleBook/Nasdaq/rules/nasdaq-options-3
@@ -62,6 +65,42 @@ def now_wire():
 def option_session_date(now):
     # Keep 0DTE valid on its exchange date, including when UTC has rolled over.
     return now.astimezone(OPTION_EXPIRY_ZONE).date().isoformat()
+
+
+class _CatalogFailure(BrokerConnectionError):
+    """Only local stage names and timings may reach the Runner diagnostic."""
+
+    def __init__(self, cause, operation, started=None, dispatched=None):
+        details = dict(resource_kind="OPTION_CONTRACTS", operation=operation,
+                       error_type="TimeoutError" if isinstance(cause, TimeoutError) else "ConnectionError")
+        if started is not None:
+            now = perf_counter()
+            sent = now if dispatched is None else dispatched
+            details.update(queue_ms=round((sent-started)*1000), native_ms=round((now-sent)*1000))
+        super().__init__("IB option read did not complete on its bound connection", details=details)
+
+
+async def _expiry_details(ib, instrument):
+    # With RaiseRequestErrors off, ib_async may settle a refused request
+    # with the rows accumulated so far. errorEvent carries the exact original
+    # request object. Never accept those rows as a complete expiry or confuse
+    # an unrelated market-data subscription error with this metadata read.
+    no_definition = []
+
+    def on_error(req_id, code, message, contract):
+        if contract is instrument:
+            no_definition.append(code == 200 and 'no security definition' in str(message).lower())
+
+    event = getattr(ib, "errorEvent", None)
+    if event is not None:
+        event += on_error
+    try:
+        rows = tuple(await ib.reqContractDetailsAsync(instrument))
+        check(not no_definition or (not rows and all(no_definition)), "IB option expiry listing was refused")
+        return rows
+    finally:
+        if event is not None:
+            event -= on_error
 
 
 def native_decimal(value):
@@ -323,10 +362,15 @@ class IBOptionReads:
             started = perf_counter()
             async with self._option_parameter_reads:
                 dispatched = perf_counter()
-                under_id = await self._underlying(ib, symbol)
-                qualified = perf_counter()
-                chains = await asyncio.wait_for(ib.reqSecDefOptParamsAsync(symbol, "", "STK", under_id),
-                                               self._qualification_timeout)
+                stage = 'OPTION_UNDERLYING'
+                try:
+                    under_id = await self._underlying(ib, symbol)
+                    qualified = perf_counter()
+                    stage = 'OPTION_PARAMETERS'
+                    chains = await asyncio.wait_for(ib.reqSecDefOptParamsAsync(symbol, "", "STK", under_id),
+                                                   self._qualification_timeout)
+                except (ConnectionError, TimeoutError) as exc:
+                    raise _CatalogFailure(exc, stage, started, dispatched) from exc
             LOG.info("IB option parameters symbol=%s queue_ms=%d underlying_ms=%d parameters_ms=%d",
                      symbol, round((dispatched-started)*1000), round((qualified-dispatched)*1000),
                      round((perf_counter()-qualified)*1000))
@@ -391,36 +435,46 @@ class IBOptionReads:
         if value is not None:
             return value
         guard = self._option_expiry_listing_keys.setdefault(key, asyncio.Lock())
-        async with guard:
-            check(self._option_connection == connection and self._option_account_binding == account,
-                  "Verified option context changed before expiry discovery")
-            value = cached()
-            if value is not None:
-                return value
-            instrument = Option(underlying, native_expiry, right='',
-                                exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
-            started = perf_counter()
-            try:
+        started, dispatched = perf_counter(), None
+        try:
+            deadline = loop.time() + NATIVE_EXPIRY_LISTING_TIMEOUT
+            async with asyncio.timeout_at(deadline), guard:
+                check(self._option_connection == connection and self._option_account_binding == account,
+                      "Verified option context changed before expiry discovery")
+                value = cached()
+                if value is not None:
+                    return value
+                instrument = Option(underlying, native_expiry, right='',
+                                    exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
                 async with self._option_catalog_reads, self._option_contract_detail_slots:
                     if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
                         return (), now_wire(), 0, 0, False
+                    check(self._option_connection == connection and self._option_account_binding == account,
+                          "Verified option context changed while queueing expiry discovery")
+                    if loop.time() >= deadline:
+                        raise TimeoutError
                     dispatched = perf_counter()
-                    details = tuple(await asyncio.wait_for(ib.reqContractDetailsAsync(instrument), self._qualification_timeout))
+                    details = await _expiry_details(ib, instrument)
                     received = perf_counter()
-            except RequestError as error:
-                if error.code != 200 or 'no security definition' not in error.message.lower():
-                    raise
-                return (), now_wire(), 0, 0, False
-            check(self._option_connection == connection and self._option_account_binding == account,
-                  "Verified option context changed during expiry discovery")
-            check(len(details) <= 10000, 'Narrow the IB contract query bounds')
-            observed = now_wire()
-            if 0 < len(details) <= 4096:
-                self._option_expiry_listings[key] = (loop.time(), details, observed)
-                self._option_expiry_listings.move_to_end(key)
-                while len(self._option_expiry_listings) > 12:
-                    self._option_expiry_listings.popitem(last=False)
-            return details, observed, round((dispatched-started)*1000), round((received-dispatched)*1000), False
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                check(self._option_connection == connection and self._option_account_binding == account,
+                      "Verified option context changed during expiry discovery")
+                check(len(details) <= 10000, 'Narrow the IB contract query bounds')
+                observed = now_wire()
+                if 0 < len(details) <= 4096:
+                    self._option_expiry_listings[key] = (loop.time(), details, observed)
+                    self._option_expiry_listings.move_to_end(key)
+                    while len(self._option_expiry_listings) > 12:
+                        self._option_expiry_listings.popitem(last=False)
+                return details, observed, round((dispatched-started)*1000), round((received-dispatched)*1000), False
+        except (ConnectionError, TimeoutError) as exc:
+            stage = 'OPTION_EXPIRY_QUEUE' if dispatched is None else 'OPTION_EXPIRY_LISTING'
+            raise _CatalogFailure(exc, stage, started, dispatched) from exc
+        except RequestError as error:
+            if error.code != 200 or 'no security definition' not in error.message.lower():
+                raise
+            return (), now_wire(), 0, 0, False
 
     def _listed_expiry_page(self, bound, request, *, under_id=None, listing=None):
         query = replace(request, cursor=None)
@@ -585,6 +639,8 @@ class IBOptionReads:
                 if isinstance(details, TimeoutError) and request.strike_page is not None:
                     unverified += 1
                     continue
+                if isinstance(details, (ConnectionError, TimeoutError)):
+                    raise _CatalogFailure(details, 'OPTION_CONTRACT_DETAIL') from details
                 if isinstance(details, BaseException):
                     raise details
                 # IB's parameter cross-product includes nonexistent contracts.
@@ -631,7 +687,20 @@ class IBOptionReads:
                         task.cancel()
                 await asyncio.gather(*prefetched.values(), return_exceptions=True)
 
-        return await self._option_read(request, read)
+        try:
+            return await self._option_read(request, read)
+        except BrokerConnectionError as exc:
+            failure = exc if isinstance(exc, _CatalogFailure) else _CatalogFailure(
+                exc.__cause__ or exc, 'OPTION_CONNECTION')
+            details = failure.details
+            details['expiry'] = request.expiry_from if request.expiry_from == request.expiry_to else None
+            symbol = request.underlying if re.fullmatch(r"[A-Z][A-Z0-9.]{0,5}", request.underlying) else '-'
+            LOG.warning("IB option catalog unavailable operation=%s symbol=%s expiry=%s error_type=%s "
+                        "queue_ms=%s native_ms=%s", details['operation'], symbol, details['expiry'] or '-',
+                        details['error_type'], details.get('queue_ms'), details.get('native_ms'))
+            if failure is exc:
+                raise
+            raise failure from exc
 
     async def qualify_option_contracts(self, request):
         check(type(request) is QualificationRequest, "Expected an exact option qualification request")

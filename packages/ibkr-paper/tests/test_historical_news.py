@@ -1,10 +1,15 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from ib_async import IB
+from algo_trader_broker_adapter_ibkr_paper import historical_news
+from algo_trader_broker_adapter_ibkr_paper import client as client_module
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.exceptions import IBScreenerError
+from algo_trader_broker_adapter_ibkr_paper.native_requests import request_future
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
 from algo_trader_broker_sdk import BrokerHistoricalNewsRequest
 
@@ -39,3 +44,165 @@ async def test_incomplete_news_is_not_an_empty_page(response, code):
     with pytest.raises(IBScreenerError) as error:
         await client.request_historical_news(request())
     assert error.value.code == code
+
+
+def socket():
+    # Real ib_async request registry and callbacks, no network or Gateway.
+    ib = IB()
+    ib.client.getReqId = Mock(side_effect=iter(range(42, 99)))
+    ib.client.reqHistoricalNews = Mock()
+    return ib
+
+
+def bound():
+    client, _ = fixture_client([])
+    ib = socket()
+    client.ensure_connected.return_value = ib
+    return client, ib
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+async def test_native_refusal_never_returns_success_or_a_partial_page(partial, raises):
+    client, ib = bound()
+    ib.RaiseRequestErrors = raises
+    before = len(ib.errorEvent)
+
+    def send(key, *_):
+        if partial:
+            ib.wrapper.historicalNews(key, "2026-12-24 12:00:00.0", "DJ-N", "fixture", "test")
+        ib.wrapper.error(key, 354, "No permission for private-id", "")
+
+    ib.client.reqHistoricalNews.side_effect = send
+    with pytest.raises(IBScreenerError) as error:
+        await client.request_historical_news(request())
+    assert error.value.code == "screener_news_permission_denied"
+    assert error.value.details["nativeCode"] == 354
+    assert "private-id" not in str(error.value)
+    assert request_future(ib.wrapper, 42) is None
+    assert len(ib.errorEvent) == before
+    ib.client.reqHistoricalNews.assert_called_once_with(42, 123, "DJ-N+BRFG", "2026-12-24 17:59:59", "", 100, [])
+
+
+@pytest.mark.asyncio
+async def test_competing_session_is_not_an_entitlement_failure():
+    client, ib = bound()
+    ib.client.reqHistoricalNews.side_effect = lambda key, *_: ib.wrapper.error(
+        key, 10197, "Not allowed: competing live session", "")
+    with pytest.raises(IBScreenerError) as error:
+        await client.request_historical_news(request())
+    assert error.value.code == "screener_market_data_competing_session"
+    assert error.value.details["nativeCode"] == 10197
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_does_not_leave_the_read_running_or_mask_competing_session(monkeypatch):
+    client, ib = bound()
+    monkeypatch.setattr(client_module, "PROVIDER_TIMEOUT", .01)
+    pending = asyncio.get_running_loop().create_future()
+    ib.reqNewsProvidersAsync = Mock(return_value=pending)
+    with pytest.raises(IBScreenerError) as error:
+        await client.request_news_providers()
+    assert error.value.code == "screener_news_timeout"
+    assert pending.cancelled()
+    competing = RuntimeError("News permission denied")
+    competing.code = 10197
+    ib.reqNewsProvidersAsync = AsyncMock(side_effect=competing)
+    with pytest.raises(IBScreenerError) as error:
+        await client.request_news_providers()
+    assert error.value.code == "screener_market_data_competing_session"
+
+
+@pytest.mark.asyncio
+async def test_send_error_leaves_no_request_or_handler():
+    client, ib = bound()
+    before = len(ib.errorEvent)
+    ib.client.reqHistoricalNews.side_effect = ConnectionError("fixture")
+    with pytest.raises(IBScreenerError) as error:
+        await client.request_historical_news(request())
+    assert error.value.code == "screener_news_failed"
+    assert request_future(ib.wrapper, 42) is None
+    assert len(ib.errorEvent) == before
+
+
+@pytest.mark.asyncio
+async def test_end_marker_keeps_empty_and_populated_pages_distinct_from_denial():
+    client, ib = bound()
+
+    def send(key, *_):
+        ib.errorEvent.emit(key + 1, 354, "No permission", None)
+        if key == 43:
+            ib.wrapper.historicalNews(key, "2026-12-24 12:00:00.0", "DJ-N", "fixture", "test")
+        ib.wrapper.historicalNewsEnd(key, False)
+
+    ib.client.reqHistoricalNews.side_effect = send
+    assert await client.request_historical_news(request()) == []
+    item, = await client.request_historical_news(request())
+    assert item.article_id == "fixture" and item.provider_code == "DJ-N"
+
+
+@pytest.mark.asyncio
+async def test_outage_bounded_two_in_flight_then_one_recovery_probe(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(historical_news, "monotonic", lambda: now[0])
+    monkeypatch.setattr(historical_news, "HEADLINE_TIMEOUT", .02)
+    client, ib = bound()
+    before = len(ib.errorEvent)
+    results = await asyncio.gather(*(client.request_historical_news(request()) for _ in range(13)),
+                                   return_exceptions=True)
+    assert [e.code for e in results].count("screener_news_timeout") == 2
+    assert [e.code for e in results].count("screener_news_busy") == 11
+    assert ib.client.reqHistoricalNews.call_count == 2
+    for req_id in (42, 43):
+        assert request_future(ib.wrapper, req_id) is None
+        if hasattr(ib.wrapper, "requests"):
+            assert ib.wrapper.requests.owedReqIdKey(req_id) is None
+    with pytest.raises(IBScreenerError) as blocked:
+        await client.request_historical_news(request())
+    assert blocked.value.code == "screener_news_cooldown"
+    now[0] += 31
+    monkeypatch.setattr(historical_news, "HEADLINE_TIMEOUT", 1)
+    first = asyncio.create_task(client.request_historical_news(request()))
+    await asyncio.sleep(0)
+    with pytest.raises(IBScreenerError) as retry:
+        await client.request_historical_news(request())
+    assert retry.value.code == "screener_news_cooldown"
+    ib.wrapper.historicalNewsEnd(42, False)  # Late answer to a timed-out read.
+    assert not request_future(ib.wrapper, 44).done()
+    ib.wrapper.historicalNewsEnd(44, False)
+    assert await first == []
+    ib.client.reqHistoricalNews.side_effect = lambda key, *_: ib.wrapper.historicalNewsEnd(key, False)
+    assert await client.request_historical_news(request()) == []
+    assert ib.client.reqHistoricalNews.call_count == 4
+    assert len(ib.errorEvent) == before
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_socket_replacement_release_old_reads_without_cooling_new_connection(monkeypatch):
+    client, ib = bound()
+    before = len(ib.errorEvent)
+    pending = asyncio.create_task(client.request_historical_news(request()))
+    await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert request_future(ib.wrapper, 42) is None
+    assert len(ib.errorEvent) == before
+    monkeypatch.setattr(historical_news, "HEADLINE_TIMEOUT", .01)
+    for _ in range(2):
+        with pytest.raises(IBScreenerError) as error:
+            await client.request_historical_news(request())
+        assert error.value.code == "screener_news_timeout"
+    second = socket()
+    client.ensure_connected.return_value = second
+    second.client.reqHistoricalNews.side_effect = lambda key, *_: second.wrapper.historicalNewsEnd(key, False)
+    assert await client.request_historical_news(request()) == []
+    second.client.reqHistoricalNews.side_effect = None
+    pending = asyncio.create_task(client.request_historical_news(request()))
+    await asyncio.sleep(0)
+    client._connected_since = datetime.now(timezone.utc)
+    second.wrapper.historicalNewsEnd(43, False)
+    with pytest.raises(IBScreenerError) as changed:
+        await pending
+    assert changed.value.code == "screener_news_connection_changed"
