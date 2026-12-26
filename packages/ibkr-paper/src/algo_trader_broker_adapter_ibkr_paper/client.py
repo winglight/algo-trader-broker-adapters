@@ -2609,9 +2609,7 @@ class IBAsyncClient:
         if order.orderId and order.orderType in {"STP", "STP LMT"}:
             if requested_close:
                 stock_stop = order
-            order = await self._copy_working_stop(ib, contract, order)
-            if stock_stop is not None and order.openClose != "C" and submission_gate is None:
-                raise IBOrderError("A stock stop with ambiguous openClose requires guarded authorization")
+            order = await self._copy_working_stop(ib, contract, order, guarded=submission_gate is not None)
         if order.orderId and order.orderType == "LMT" and order.openClose == "O":
             contract, order = await self._copy_working_entry_limit(ib, contract, order)
         early_fields = explicit_early_fields(order)
@@ -2636,7 +2634,7 @@ class IBAsyncClient:
                     if stock_stop is not None:
                         # No network read here. Recheck the current callback cache
                         # after the asynchronous guard and before consuming it.
-                        current = await self._copy_working_stop(ib, contract, stock_stop)
+                        current = await self._copy_working_stop(ib, contract, stock_stop, guarded=True)
                         if (not order.permId or current.permId != order.permId
                                 or current.clientId != order.clientId or order.clientId != ib.client.clientId
                                 or current.openClose != order.openClose):
@@ -2671,7 +2669,7 @@ class IBAsyncClient:
             return native, modified
         raise IBOrderError("Working entry limit is absent from the current IB session cache")
 
-    async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any) -> Any:
+    async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any, *, guarded=False) -> Any:
         # The broker's current order carries its original TIF, OCA/parent,
         # trigger method, session and native client identity. Only price and size change.
         matches = [trade for trade in ib.openTrades() if trade.order.orderId == requested.orderId]
@@ -2684,9 +2682,15 @@ class IBAsyncClient:
                     or (requested.account and existing.account != requested.account)
                     or trade.orderStatus.status not in {"Submitted", "PreSubmitted"}):
                 raise IBOrderError("Working stop is absent from the current IB session cache")
-            if contract.secType == "STK" and requested.openClose == "C" and existing.openClose != "C":
+            closing_stock = contract.secType == "STK" and requested.openClose == "C"
+            present, reported = getattr(trade, "_ati_stop_open_close", (None, None))
+            if closing_stock and present is True and reported != "C":
+                raise IBOrderError("Working stock stop explicitly conflicts with closing intent")
+            if closing_stock and existing.openClose != "C":
                 # openClose=O can be the stock callback default. Even a guarded
                 # replay must remain a price-only tightening at the last read.
+                if not guarded or present is not False:
+                    raise IBOrderError("Default stock openClose requires guarded proof of field absence")
                 if not (existing.openClose == "O" and existing.orderType == "STP"
                         and existing.totalQuantity == requested.totalQuantity
                         and trade.orderStatus.filled == 0 and trade.orderStatus.remaining == requested.totalQuantity
@@ -2695,6 +2699,9 @@ class IBAsyncClient:
                              or (existing.action == "SELL" and 0 < existing.auxPrice < requested.auxPrice))):
                     raise IBOrderError("Working stock stop no longer permits tightening")
             modified = copy.copy(existing)
+            if closing_stock:
+                # Never send a decoder-generated OPEN or mutate the cached order.
+                modified.openClose = requested.openClose
             modified.auxPrice = requested.auxPrice
             modified.totalQuantity = requested.totalQuantity
             if requested.orderType == "STP LMT":

@@ -105,7 +105,7 @@ async def test_entry_limit_amends_only_price_on_the_exact_working_order():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["none", "flat", "other_client", "replaced", "tightened", "filled", "unguarded"])
+@pytest.mark.parametrize("change", ["none", "flat", "other_client", "replaced", "tightened", "filled", "unguarded", "explicit", "unknown"])
 async def test_stock_close_rechecks_inventory_despite_replayed_default_open_flag(change):
     from algo_trader_broker_sdk.submission_gate import SubmissionGate
     from algo_trader_broker_sdk import StockOrderRequest, BrokerContractError
@@ -118,6 +118,7 @@ async def test_stock_close_rechecks_inventory_despite_replayed_default_open_flag
                          account="DU1", orderRef=reference, tif="GTC", triggerMethod=4)
     assert existing.openClose == "O"
     trade = SimpleNamespace(contract=contract, order=existing, orderStatus=SimpleNamespace(status="PreSubmitted", filled=0, remaining=100))
+    trade._ati_stop_open_close = (False, "O")
     position = dict(quantity="-100", contract=dict(conId=11, secType="STK", symbol="QQQ", currency="USD"))
     ib = SimpleNamespace(openTrades=lambda: [trade], client=SimpleNamespace(clientId=40),
         isConnected=lambda: True, reqContractDetailsAsync=AsyncMock(return_value=[SimpleNamespace(contract=contract)]),
@@ -138,6 +139,10 @@ async def test_stock_close_rechecks_inventory_despite_replayed_default_open_flag
             existing.auxPrice = 680.15
         elif change == "filled":
             trade.orderStatus.filled = 1
+        elif change == "explicit":
+            trade._ati_stop_open_close = (True, "O")
+        elif change == "unknown":
+            trade._ati_stop_open_close = (None, None)
 
     gate = SubmissionGate(authorize, lambda: None)
     request = StockOrderRequest(symbol="QQQ", side="BUY", quantity=100, order_type="STP", stop_price=680.25,
@@ -148,7 +153,7 @@ async def test_stock_close_rechecks_inventory_despite_replayed_default_open_flag
         assert gate.consumed
         client._place_order_async.assert_awaited_once()
         amended = client._place_order_async.await_args.args[2]
-        assert (amended.auxPrice, amended.totalQuantity, amended.openClose) == (680.25, 100, "O")
+        assert (amended.auxPrice, amended.totalQuantity, amended.openClose) == (680.25, 100, "C")
         assert (amended.orderId, amended.permId, amended.triggerMethod) == (89, 42, 4)
         assert float(existing.auxPrice) == 680.49
     else:
