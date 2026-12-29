@@ -59,6 +59,7 @@ class RealTimePrice:
     high: float | None = None
     low: float | None = None
     volume: float | None = None
+    live_quote: bool | None = None
 
 
 @dataclass(slots=True)

@@ -21,6 +21,9 @@ class PriceStream:
         self.ib, self.contract = ib, contract
         self.req_id = ib.client.getReqId()
         self.ticker = Ticker(contract=contract, defaults=ib.wrapper.defaults)
+        # Ticker defaults to live, before IB has reported the feed for this request.
+        if getattr(contract, "secType", None) == "STK":
+            self.ticker.marketDataType = 0
         self.queue = asyncio.Queue(queue_size)
         self.failure = asyncio.get_running_loop().create_future()
         self.closed = asyncio.get_running_loop().create_future()

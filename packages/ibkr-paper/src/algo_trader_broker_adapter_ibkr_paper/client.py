@@ -5039,7 +5039,7 @@ def _build_depth_exchanges(raw: Any, contract: Any) -> tuple[dict[str, Any], ...
 def _build_realtime_price(ticker: Any) -> RealTimePrice:
     contract = getattr(ticker, "contract", None)
     symbol = getattr(contract, "symbol", None) if contract else None
-    return RealTimePrice(
+    price = RealTimePrice(
         symbol=symbol or "",
         bid=_optional_price(getattr(ticker, "bid", None)),
         ask=_optional_price(getattr(ticker, "ask", None)),
@@ -5054,6 +5054,10 @@ def _build_realtime_price(ticker: Any) -> RealTimePrice:
         low=_optional_price(getattr(ticker, "low", None)),
         volume=_optional_price(getattr(ticker, "volume", None)),
     )
+    if getattr(contract, "secType", None) == "STK":
+        feed = getattr(ticker, "marketDataType", None)
+        price.live_quote = feed == 1 if feed in (1, 2, 3, 4) else None
+    return price
 
 
 def _build_tick_by_tick(

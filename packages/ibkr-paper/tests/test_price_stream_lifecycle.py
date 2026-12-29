@@ -52,3 +52,29 @@ async def test_generic_snapshot_uses_bounded_stream_and_cleans_up_on_timeout(has
     assert requests[0][1:] == ('233,258', False, False)
     assert len(cancelled) == 1
     assert ib.errorEvent.handlers == []
+
+
+@pytest.mark.asyncio
+async def test_stock_quote_quality_requires_native_type_for_this_request():
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+    from ib_async import IB, Stock
+    from algo_trader_broker_adapter_ibkr_paper.client import _build_realtime_price
+    from algo_trader_broker_adapter_ibkr_paper.price_stream import PriceStream
+
+    ib = IB()
+    ib.client.getReqId = lambda: 17
+    ib.client.reqMktData = ib.client.cancelMktData = Mock()
+    stream = PriceStream(ib, Stock("SPY", "SMART", "USD", conId=101), snapshot=False,
+                         queue_size=4, serialize=_build_realtime_price, competing_error=lambda *_: False)
+    try:
+        for feed, expected in [(None, None), (1, True), (2, False), (3, False), (4, False)]:
+            ib.wrapper.lastTime = datetime.now(timezone.utc)
+            if feed is not None:
+                ib.wrapper.marketDataType(stream.req_id, feed)
+            ib.wrapper.priceSizeTick(stream.req_id, 1, 700 + (feed or 0), 1)
+            ib.wrapper.tcpDataProcessed()
+            tick = await asyncio.wait_for(anext(stream), 1)
+            assert tick.live_quote is expected
+    finally:
+        await stream.aclose()
