@@ -1,7 +1,7 @@
 """Bounded native intraday bars and historical ticks; never archive coverage."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -124,6 +124,28 @@ async def read_history(adapter, request):
     query = asdict(request)
     query.pop("cursor")
     start, end = timestamp(request.time_from), timestamp(request.time_to)
+
+    # Only the explicit closed-session display request opts into a single
+    # page for several contracts. Regular charts keep their original cursors.
+    if request.prefer_closed_reference and 1 < len(request.bindings) <= 8:
+        singles = [replace(request, bindings=(binding,)) for binding in request.bindings]
+        if (session_bars(singles[0], start, end)
+                and request.limit * timedelta(minutes=15) >= (end - start) * len(singles)):
+            # Each read still goes through the bound connection, the shared
+            # eight request semaphore, and the HMDS send pacing queue.
+            tasks = [asyncio.create_task(read_history(adapter, item)) for item in singles]
+            try:
+                pages = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            check(all(page.complete and not page.next_cursor for page in pages),
+                  "Incomplete IB session volume batch")
+            bars = tuple(bar for page in pages for bar in page.bars)
+            check(len(bars) <= request.limit, "IB session volume batch exceeded its bound")
+            return OptionHistoryPage("BAR", bars, (), (), None, True,
+                "PARTIAL" if bars else "UNAVAILABLE", "IBKR_NATIVE_HISTORICAL", now_wire())
 
     rth = session_bars(request, start, end)
 

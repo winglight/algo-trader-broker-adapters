@@ -447,20 +447,48 @@ class IBOptionReads:
                 value = cached()
                 if value is not None:
                     return value
-                instrument = Option(underlying, native_expiry, right='',
-                                    exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
-                async with self._option_catalog_reads, self._option_contract_detail_slots:
-                    if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
-                        return (), now_wire(), 0, 0, False
-                    check(self._option_connection == connection and self._option_account_binding == account,
-                          "Verified option context changed while queueing expiry discovery")
-                    if loop.time() >= deadline:
-                        raise TimeoutError
-                    dispatched = perf_counter()
-                    details = await _expiry_details(ib, instrument)
-                    received = perf_counter()
-                    if loop.time() >= deadline:
-                        raise TimeoutError
+                async def ladder(right):
+                    nonlocal dispatched
+                    instrument = Option(underlying, native_expiry, right=right,
+                                        exchange='SMART', multiplier='100', currency='USD', tradingClass=underlying)
+                    async with self._option_catalog_reads, self._option_contract_detail_slots:
+                        if native_expiry < option_session_date(datetime.now(timezone.utc)).replace('-', ''):
+                            return ()
+                        check(self._option_connection == connection and self._option_account_binding == account,
+                              "Verified option context changed while queueing expiry discovery")
+                        if loop.time() >= deadline:
+                            raise TimeoutError
+                        dispatched = dispatched or perf_counter()
+                        try:
+                            rows = await _expiry_details(ib, instrument)
+                        except RequestError as error:
+                            if error.code == 200 and 'no security definition' in error.message.lower():
+                                return ()
+                            raise
+                        check(not right or all(row.contract.right == right for row in rows),
+                              "IB expiry ladder changed option right")
+                        return rows
+
+                if underlying in {'SPY', 'QQQ'}:
+                    # A long SMART wildcard is serialized by Gateway. Ask
+                    # for each right on the same Runner connection, using two
+                    # existing slots. Never cache or page a partial ladder.
+                    tasks = [asyncio.create_task(ladder(side)) for side in ('C', 'P')]
+                    try:
+                        calls, puts = await asyncio.gather(*tasks)
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    check(bool(calls) == bool(puts), "Incomplete IB expiry ladders")
+                    details = calls + puts
+                else:
+                    details = await ladder('')
+                received = perf_counter()
+                if dispatched is None:
+                    return (), now_wire(), 0, 0, False
+                if loop.time() >= deadline:
+                    raise TimeoutError
                 check(self._option_connection == connection and self._option_account_binding == account,
                       "Verified option context changed during expiry discovery")
                 check(len(details) <= 10000, 'Narrow the IB contract query bounds')

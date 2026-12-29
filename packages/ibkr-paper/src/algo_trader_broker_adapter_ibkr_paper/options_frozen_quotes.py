@@ -25,6 +25,7 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
     rows = []
     observations, native_greeks, books = {}, {}, {}
     by_ticker = {}
+    models_ready = set()
     if selected:
         ib = IB()
         retain_quote_observations(ib.wrapper)
@@ -42,11 +43,19 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 # Gateway can answer a frozen request with type 1 and still
                 # supply valid model computation (tick 13). Keep that evidence
                 # with its actual mode. Only type 2 supplies a frozen book.
-                native = greeks.observation(req_id, binding, mode)
                 previous = native_greeks.get(identity)
-                if (native is not None and (previous is None or native.observed_at > previous.observed_at)
-                        and any(value is not None for value in normalized_greeks(native)[:5])):
-                    native_greeks[identity] = native
+                # Bid/size callbacks need not serialize the previous model
+                # again. Only a new tick 13 can advance its own clock.
+                tick = greeks.rows.get(req_id)
+                if tick and (previous is None or tick[0] > previous.observed_at):
+                    native = greeks.observation(req_id, binding, mode)
+                    fields = normalized_greeks(native)[:5]
+                    if any(value is not None for value in fields):
+                        native_greeks[identity] = native
+                        if None not in fields and fields[4] != '0':
+                            models_ready.add(identity)
+                        else:
+                            models_ready.discard(identity)
                 if mode != 2:
                     continue
                 capture_observations(ticker, observations.setdefault(identity, {}), started)
@@ -81,13 +90,11 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                             await changed.wait()
                 except TimeoutError:
                     pass
-                # The same broker packet usually has the session volume and
-                # model Greeks. The follow-up for missing Greeks can wait
-                # longer because the table already has its frozen books.
+                # Tick 8 on a frozen socket has no session date. Keep any
+                # observation already received but never wait for it to
+                # complete the dated volume supplied independently by HMDS.
                 def metrics_pending():
-                    return any(normalized_greeks(native_greeks.get(id(ticker)))[4] in (None, '0')
-                               or ticker.marketDataType == 2 and 'volume' not in observations.get(id(ticker), {})
-                               for _, ticker in rows)
+                    return len(models_ready) < len(rows)
 
                 if metrics_pending():
                     try:

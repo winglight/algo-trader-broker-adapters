@@ -493,3 +493,78 @@ async def test_lost_binding_or_cancelled_read_cannot_populate_a_catalog(monkeypa
         await adapter.list_option_contracts(query)
     assert not adapter._option_expiry_listings and not adapter._option_expiry_pages
     assert not adapter._option_catalog and len(ib.errorEvent) == listeners
+
+
+@pytest.mark.asyncio
+async def test_closed_volume_group_uses_one_page_and_keeps_missing_contracts_empty(monkeypatch):
+    from datetime import datetime, timezone
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+
+    adapter = IBKRPaperAdapter({})
+    all_started = asyncio.Event()
+    seen = []
+
+    async def connection(_, operation):
+        return await operation(None, SimpleNamespace(native_account_ref='test'))
+
+    async def read(_, account, operation):
+        return await operation(None)
+
+    async def bars(adapter, ib, contract, request, start, end, *, rth):
+        assert rth and len(request.bindings) == 1
+        seen.append(contract.conId)
+        if len(seen) == 8:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), 1)
+        if contract.conId == 4:
+            return []
+        return [SimpleNamespace(date=datetime(2025, 12, 1, 14, 30, tzinfo=timezone.utc),
+            open=1, close=1, high=1, low=1, volume=contract.conId)]
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_bound_contracts', lambda r: [
+        Option('QQQ', '20991218', 500, 'C', conId=int(b.broker_contract_id)) for b in r.bindings])
+    monkeypatch.setattr(adapter._option_volume_connection, 'run', read)
+    monkeypatch.setattr(options_history, 'native_page', bars)
+    bindings = tuple(history(i).bindings[0] for i in range(1, 9))
+    page = await adapter.option_history(replace(history(1), bindings=bindings, prefer_closed_reference=True))
+    assert page.complete and page.next_cursor is None and page.coverage == 'PARTIAL'
+    assert [(b.canonical_id, b.volume) for b in page.bars] == [
+        (b.canonical_id, i) for i, b in enumerate(bindings, 1) if i != 4]
+    assert adapter._option_session_bar_slots._value == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('missing', [False, True])
+async def test_dense_expiry_joins_both_rights_before_paging(monkeypatch, missing):
+    ib, adapter, query = full_catalog(monkeypatch)
+    started = set()
+    ready = asyncio.Event()
+
+    async def params(*args):
+        return 100, SimpleNamespace(expirations={'20991218'})
+
+    async def detail(instrument):
+        started.add(instrument.right)
+        if started == {'C', 'P'}:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 1)
+        if instrument.right == 'P' and missing:
+            return []
+        row = expiry_rows()[int(instrument.right == 'P')]
+        row.contract.symbol = row.contract.tradingClass = row.underSymbol = 'SPY'
+        row.contract.localSymbol = row.contract.localSymbol.replace('NVDA ', 'SPY  ')
+        return [row]
+
+    monkeypatch.setattr(ib, 'reqContractDetailsAsync', detail)
+    monkeypatch.setattr(adapter, '_option_chain_parameters', params)
+    query = replace(query, underlying='SPY')
+    if missing:
+        with pytest.raises(BrokerContractError, match='Incomplete IB expiry'):
+            await adapter.list_option_contracts(query)
+        assert not adapter._option_expiry_listings and not adapter._option_catalog
+    else:
+        first = await adapter.list_option_contracts(query)
+        last = await adapter.list_option_contracts(replace(query, cursor=first.next_cursor))
+        assert [c.key.right for c in first.contracts + last.contracts] == ['C', 'P']
+        assert first.observed_at == last.observed_at and last.complete
