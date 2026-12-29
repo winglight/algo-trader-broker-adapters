@@ -568,3 +568,40 @@ async def test_dense_expiry_joins_both_rights_before_paging(monkeypatch, missing
         last = await adapter.list_option_contracts(replace(query, cursor=first.next_cursor))
         assert [c.key.right for c in first.contracts + last.contracts] == ['C', 'P']
         assert first.observed_at == last.observed_at and last.complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', ['zero', 'positive', 'empty', 'wrong_date', 'duplicate'])
+async def test_daily_rth_volume_is_bound_to_the_exact_exchange_date(monkeypatch, result):
+    from datetime import date
+    adapter, ib = IBKRPaperAdapter({}), IB()
+    query = replace(history(1), timeframe='1Day', limit=1, prefer_closed_reference=True)
+
+    async def connection(_, operation):
+        return await operation(ib, SimpleNamespace(native_account_ref='test'))
+
+    async def read(_, account, operation):
+        return await operation(ib)
+
+    def send(req_id, contract, until, duration, interval, kind, rth, *args):
+        assert (duration, interval, kind, rth) == ('1 D', '1 day', 'TRADES', True)
+        row = SimpleNamespace(date=date(2025, 12, 2 if result == 'wrong_date' else 1),
+            open=1, close=1, high=1, low=1, volume=0 if result == 'zero' else 7)
+        settle_request(ib.wrapper, req_id, [] if result == 'empty' else [row] * (2 if result == 'duplicate' else 1))
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_bound_contracts', lambda _: [Option('SPY', '20991218', 500, 'C', conId=1)])
+    monkeypatch.setattr(adapter._option_volume_connection, 'run', read)
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 42)
+    monkeypatch.setattr(ib.client, 'reqHistoricalData', send)
+    if result in ('duplicate', 'wrong_date'):
+        with pytest.raises(BrokerContractError, match='session date'):
+            await adapter.option_history(query)
+        return
+    page = await adapter.option_history(query)
+    assert page.complete and page.source == 'IBKR_NATIVE_RTH_DAY'
+    if result == 'empty':
+        assert not page.bars and page.coverage == 'UNAVAILABLE'
+    else:
+        assert page.coverage == 'COMPLETE' and len(page.bars) == 1
+        assert page.bars[0].time == query.time_from and page.bars[0].volume == (0 if result == 'zero' else 7)

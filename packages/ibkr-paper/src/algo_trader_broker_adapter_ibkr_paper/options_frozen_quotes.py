@@ -1,6 +1,8 @@
 """Broker frozen top of book for display, on a separate read-only connection."""
 
 import asyncio
+import logging
+from time import monotonic
 from datetime import datetime, timezone
 from decimal import Decimal
 from secrets import randbelow
@@ -14,6 +16,7 @@ from .options_quotes import amount, capture_observations, size
 from .options_reads import now_wire
 
 
+LOG = logging.getLogger(__name__)
 FROZEN_FEED = 'IBKR_FROZEN'
 
 
@@ -32,6 +35,8 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
         greeks = GreekCapture(ib)
         changed = asyncio.Event()
         started = datetime.now(timezone.utc)
+        began = monotonic()
+        connected = sent = None
 
         def update(tickers):
             for ticker in tickers:
@@ -73,6 +78,7 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                 await connect_native_socket(ib, active.client.host, active.client.port,
                     client_id=100000000 + randbelow(100000000), timeout=min(timeout, 3))
                 check(bound.native_account_ref in ib.managedAccounts(), 'IB frozen quote account changed')
+                connected = monotonic()
                 ib.reqMarketDataType(2)
                 for binding, contract in selected:
                     ticker = ib.reqMktData(contract, '', False, False)
@@ -81,34 +87,35 @@ async def read_frozen_snapshot(active, bound, request, contracts, closed, *, tim
                     greeks.register(req_id)
                     rows.append((binding, ticker))
                     by_ticker[id(ticker)] = (binding, req_id)
-                # A single illiquid contract must not hold every frozen
-                # price until the socket's full timeout.
-                try:
-                    async with asyncio.timeout(1.5 if not request.prefer_closed_reference else None):
-                        while any(id(ticker) not in books for _, ticker in rows):
+                sent = monotonic()
+                # The workbench requests both book and model in one pass.
+                # A missing side must not eat the whole recovery deadline.
+                if request.prefer_closed_reference:
+                    async with asyncio.timeout(3.5):
+                        while len(books) < len(rows) or len(models_ready) < len(rows):
                             changed.clear()
                             await changed.wait()
-                except TimeoutError:
-                    pass
-                # Tick 8 on a frozen socket has no session date. Keep any
-                # observation already received but never wait for it to
-                # complete the dated volume supplied independently by HMDS.
-                def metrics_pending():
-                    return len(models_ready) < len(rows)
-
-                if metrics_pending():
+                else:
                     try:
-                        async with asyncio.timeout(4 if request.prefer_closed_reference else 0.35):
-                            while metrics_pending():
+                        async with asyncio.timeout(1.5):
+                            while len(books) < len(rows):
                                 changed.clear()
                                 await changed.wait()
                     except TimeoutError:
                         pass
+                    async with asyncio.timeout(.35):
+                        while len(models_ready) < len(rows):
+                            changed.clear()
+                            await changed.wait()
         except OSError:
             pass  # Preserve any sides received before the display deadline.
         finally:
             greeks.close()
             ib.disconnect()
+            LOG.info("IB frozen batch requested=%d books=%d models=%d connect_ms=%s sent_ms=%s elapsed_ms=%d",
+                     len(selected), len(books), len(models_ready),
+                     round(1000*(connected-began)) if connected else None,
+                     round(1000*(sent-began)) if sent else None, round(1000*(monotonic()-began)))
 
     received = now_wire()
     quotes = []

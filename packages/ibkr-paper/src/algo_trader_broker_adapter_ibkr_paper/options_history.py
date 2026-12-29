@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import asdict, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -42,6 +42,13 @@ def session_bars(request, start, end):
             and request.limit * timedelta(minutes=15) >= end - start)
 
 
+def daily_session(request, start, end):
+    # One completed NY session only. Never reinterpret daily OHLC as
+    # intraday bars or route general daily chart queries through this lane.
+    return (request.timeframe == "1Day" and request.prefer_closed_reference is True
+            and request.limit == 1 and session_bars(replace(request, timeframe="15Min", limit=27), start, end))
+
+
 async def native_page(adapter, ib, contract, request, start, end, *, rth=False):
     from ib_async.wrapper import RequestError
     # IB's small-bar pacing rules apply to bars <=30s. Session bars have
@@ -61,7 +68,8 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False):
         if request.data_kind == "BAR":
             until = end.replace(microsecond=0) + (timedelta(seconds=1) if end.microsecond else timedelta())
             ib.client.reqHistoricalData(req_id, contract, until.strftime("%Y%m%d-%H:%M:%S"),
-                "1 D", BAR_SIZES[request.timeframe], "TRADES", rth, 2, False, [])
+                "1 D", "1 day" if request.timeframe == "1Day" else BAR_SIZES[request.timeframe],
+                "TRADES", rth, 2, False, [])
         else:
             ib.client.reqHistoricalTicks(req_id, contract, start.strftime("%Y%m%d-%H:%M:%S"), "", 1000,
                 "BID_ASK" if request.data_kind == "QUOTE" else "TRADES", False, False, [])
@@ -119,11 +127,12 @@ def normalize(row, request, canonical_id, at):
 async def read_history(adapter, request):
     check(type(request) is OptionHistoryRequest and request.feed == "provider_native",
           "IB historical data requires explicit provider_native feed")
-    if request.data_kind == "BAR" and request.timeframe not in BAR_SIZES:
+    start, end = timestamp(request.time_from), timestamp(request.time_to)
+    daily = daily_session(request, start, end)
+    if request.data_kind == "BAR" and request.timeframe not in BAR_SIZES and not daily:
         raise BrokerCapabilityError("IB option history supports native intraday bar sizes only", code="HISTORY_TIMEFRAME_UNSUPPORTED")
     query = asdict(request)
     query.pop("cursor")
-    start, end = timestamp(request.time_from), timestamp(request.time_to)
 
     # Only the explicit closed-session display request opts into a single
     # page for several contracts. Regular charts keep their original cursors.
@@ -147,7 +156,7 @@ async def read_history(adapter, request):
             return OptionHistoryPage("BAR", bars, (), (), None, True,
                 "PARTIAL" if bars else "UNAVAILABLE", "IBKR_NATIVE_HISTORICAL", now_wire())
 
-    rth = session_bars(request, start, end)
+    rth = daily or session_bars(request, start, end)
 
     async def read(ib, bound):
         async with (adapter._option_session_bar_slots if rth else adapter._option_history_lock):
@@ -171,6 +180,15 @@ async def read_history(adapter, request):
                     rows = await adapter._option_volume_connection.run(ib, bound.native_account_ref, read_volume)
                 else:
                     rows = await native_page(adapter, ib, contract, request, position, chunk_end)
+                if daily:
+                    # IB daily bars carry an exchange date, not a tick clock.
+                    # Bind only the exact requested day to its session open.
+                    day = start.astimezone(ZoneInfo("America/New_York")).date()
+                    check(len(rows) <= 1 and all(type(row.date) is date and row.date == day for row in rows),
+                          "Unexpected IB session date or multiple daily bars")
+                    bars = tuple(normalize(row, request, request.bindings[0].canonical_id, start) for row in rows)
+                    return OptionHistoryPage("BAR", bars, (), (), None, True,
+                        "COMPLETE" if bars else "UNAVAILABLE", "IBKR_NATIVE_RTH_DAY", now_wire())
                 observed = []
                 previous = None
                 for row in rows:
