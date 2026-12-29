@@ -472,3 +472,66 @@ async def test_live_open_interest_snapshot_accepts_zero_and_never_returns_prices
     assert quote.oi_observed_at and quote.oi_date is None
     assert quote.bid is quote.ask is quote.volume is None
     assert cancelled == [42] and not market_data(ib.wrapper)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('disconnect', [True, False])
+async def test_interest_page_shares_only_its_own_pending_ticks(monkeypatch, disconnect):
+    from dataclasses import replace
+    from itertools import count
+    from algo_trader_broker_sdk import BrokerConnectionError
+    from algo_trader_broker_sdk.options import BrokerOptionBinding, SnapshotRequest
+    from algo_trader_broker_adapter_ibkr_paper.options_quotes import OPEN_INTEREST_FEED, read_snapshot
+    from algo_trader_broker_adapter_ibkr_paper.options_display_reads import DisplayReads
+
+    ib = IB()
+    bindings = tuple(BrokerOptionBinding('ibkr', '1', 'paper', 'fixture', f'opt_{i:064x}', str(i),
+        'test', 'SMART', '2026-12-29T01:00:00Z', 'v') for i in range(1, 9))
+    request = SnapshotRequest('options/1.0', 'b'*64, 'profile', 1, 'fixture', 'paper',
+                              bindings, OPEN_INTEREST_FEED, 'RESEARCH', 30000, 2000)
+    contracts = [Option('QQQ', '20261230', 650+i, 'P', 'SMART', conId=i) for i in range(1, 9)]
+    reads = DisplayReads()
+    subscribed, cancelled = [], []
+    monkeypatch.setattr(ib.client, 'getReqId', count(1).__next__)
+    monkeypatch.setattr(ib.client, 'cancelMktData', cancelled.append)
+
+    def tick(req_id, size):
+        ib.wrapper.lastTime = datetime.now(timezone.utc)
+        ib.wrapper.marketDataType(req_id, 1)
+        ib.wrapper.tickSize(req_id, 28, size)
+        ib.wrapper.tcpDataProcessed()
+
+    def subscribe(req_id, _, generic, *args):
+        assert generic == '101'
+        subscribed.append(req_id)
+        if req_id < 8:
+            asyncio.get_running_loop().call_soon(tick, req_id, 0)
+
+    monkeypatch.setattr(ib.client, 'reqMktData', subscribe)
+
+    async def read(publish):
+        return await read_snapshot(ib, request, contracts, timeout=3, open_interest_only=True, publish=publish)
+
+    first = await asyncio.wait_for(reads.run(request, read), 2)
+    assert [q.oi for q in first.quotes] == [0]*7 and not cancelled
+    assert first.missing_contract_ids == (bindings[-1].canonical_id,)
+    remaining = replace(request, bindings=bindings[-1:])
+
+    async def unrelated(publish):
+        assert publish is None
+        return 'separate'
+
+    assert await reads.run(replace(remaining, expected_generation=2), unrelated) == 'separate'
+    repair = asyncio.create_task(reads.run(remaining, unrelated))
+    await asyncio.sleep(0)
+    if disconnect:
+        reads.close()
+        with pytest.raises(BrokerConnectionError):
+            await repair
+    else:
+        tick(8, 123)
+        result = await repair
+        assert result.complete and result.snapshot_id != first.snapshot_id
+        assert [(q.canonical_id, q.oi) for q in result.quotes] == [(bindings[-1].canonical_id, 123)]
+    assert sorted(cancelled) == subscribed == list(range(1, 9))
+    assert not market_data(ib.wrapper) and not reads.tasks and not reads.tails

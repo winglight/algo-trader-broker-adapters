@@ -197,6 +197,8 @@ class IBOptionReads:
         self._option_reference_quotes = OrderedDict()
         self._option_reference_reads = {}
         self._option_reference_slots = asyncio.Semaphore(8)
+        from .options_display_reads import DisplayReads
+        self._option_display_reads = DisplayReads()
         self._option_frozen_read = asyncio.Lock()
         self._option_research_snapshots = asyncio.Condition()
         self._option_research_lines = 0
@@ -217,6 +219,7 @@ class IBOptionReads:
             return
         if self._option_account_binding != verified or self._option_connection != state["connected_since"]:
             self._option_recovery_bindings.clear()
+            self._option_display_reads.close()
             self._option_volume_connection.close()
             for entry in self._option_bar_registry.values():
                 entry.fail(BrokerConnectionError("IB option bar binding invalidated"))
@@ -846,14 +849,19 @@ class IBOptionReads:
             check(request.purpose == 'RESEARCH' and len(request.bindings) <= 40,
                   'IB frozen books are restricted to bounded research reads')
 
-            async def frozen(ib, bound):
+            async def frozen(ib, bound, publish=None):
                 contracts = self._option_bound_contracts(request, fresh=True)
                 closed = closed_bindings(self, request, datetime.now(timezone.utc))
                 return await read_frozen_snapshot(ib, bound, request, contracts, closed,
-                                                  timeout=min(5.5, self._qualification_timeout))
+                                                  timeout=min(5.5, self._qualification_timeout), publish=publish)
 
-            async with self._option_frozen_read:
-                return await self._option_read(request, frozen)
+            async def frozen_read(publish):
+                async with self._option_frozen_read:
+                    return await self._option_read(request, lambda ib, bound: frozen(ib, bound, publish))
+
+            if request.prefer_closed_reference:
+                return await self._display_read(request, frozen_read)
+            return await frozen_read(None)
 
         from .options_quotes import OPEN_INTEREST_FEED, read_snapshot
         check(type(request) is SnapshotRequest and request.feed in (FEED, OPEN_INTEREST_FEED),
@@ -863,7 +871,7 @@ class IBOptionReads:
             check(request.purpose == 'RESEARCH' and len(request.bindings) <= 40,
                   'IB open interest snapshots are restricted to bounded research reads')
 
-        async def read(ib, bound):
+        async def read(ib, bound, publish=None):
             contracts = self._option_bound_contracts(request, fresh=True)
             if request.purpose == 'ENTRY':
                 current_book = self._current_option_book(request, bound)
@@ -880,7 +888,8 @@ class IBOptionReads:
                     self._option_live_observed = (bound.scope, result.observed_at)
                 return result
             if open_interest_only:
-                return await read_snapshot(ib, request, contracts, timeout=1.35, open_interest_only=True)
+                return await read_snapshot(ib, request, contracts, timeout=3.6 if publish else 1.35,
+                                           open_interest_only=True, publish=publish)
             from .options_quote_references import with_references, start_reference_reads, cancel_reference_reads
             closed = closed_bindings(self, request, datetime.now(timezone.utc))
             deadline = asyncio.get_running_loop().time() + self._qualification_timeout
@@ -909,7 +918,7 @@ class IBOptionReads:
                 self._option_live_observed = (bound.scope, result.observed_at)
             return result
 
-        if request.purpose == "RESEARCH":
+        async def research(publish):
             # Allow a foreground batch and a few targeted reads to overlap.
             # Large legacy batches reserve the entire parallel line budget.
             lines = min(len(request.bindings), 40)
@@ -919,13 +928,26 @@ class IBOptionReads:
                 self._option_research_reads += 1
                 self._option_research_lines += lines
             try:
-                return await self._option_read(request, read)
+                return await self._option_read(request, lambda ib, bound: read(ib, bound, publish))
             finally:
                 async with slots:
                     self._option_research_reads -= 1
                     self._option_research_lines -= lines
                     slots.notify_all()
+
+        if open_interest_only and request.prefer_closed_reference:
+            return await self._display_read(request, research)
+        if request.purpose == "RESEARCH":
+            return await research(None)
         return await self._option_read(request, read)
+
+    async def _display_read(self, request, operation):
+        # Fence BOTH the partial response and its exact follow-up. The
+        # background producer separately holds the native slot until cleanup.
+        async def deliver(ib, bound):
+            self._option_bound_contracts(request, fresh=True)
+            return await self._option_display_reads.run(request, operation)
+        return await self._option_read(request, deliver)
 
     def _remember_option_book(self, bound, quote):
         if bound != self._option_account_binding or quote.feed != FEED:

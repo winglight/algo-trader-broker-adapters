@@ -1,6 +1,7 @@
 """Bounded IB live snapshots with request-owned tickers and subscriptions."""
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
@@ -10,6 +11,7 @@ from algo_trader_broker_sdk.options import OptionMarketSnapshot, OptionQuote, ti
 
 from .native_requests import register_ticker, unregister_ticker
 from .options_reads import native_decimal, now_wire
+from .options_display_reads import wait_for_page
 from .options_greeks import GreekCapture, normalized_greeks
 
 
@@ -32,7 +34,7 @@ def size(value):
     return int(number) if number == number.to_integral_value() else None
 
 
-async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), open_interest_only=False):
+async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), open_interest_only=False, publish=None):
     from ib_async import Ticker
 
     subscriptions, ticks, observations, changed = [], {}, {}, asyncio.Event()
@@ -124,7 +126,27 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             return ticker.marketDataType == 1 and 'oi' in observations[id(ticker)]
 
         if open_interest_only:
-            await wait_until(lambda: all(observed_interest(ticker) for _, ticker in subscriptions), deadline)
+            def interest_snapshot():
+                received = now_wire()
+                quotes, missing = [], []
+                for binding, (_, ticker) in bound_subscriptions:
+                    if not observed_interest(ticker):
+                        missing.append(binding.canonical_id)
+                        continue
+                    metrics = observations[id(ticker)]
+                    # Only tick 27/28 for this right, including explicit zero.
+                    quotes.append(quote_from_sides(binding, ticker, {}, request, received=received,
+                        observations={key: metrics[key] for key in ('oi', 'oi_observed_at')}))
+                return OptionMarketSnapshot(str(uuid4()), tuple(quotes), tuple(missing), not missing, 0, received)
+
+            first_ms, released_ms = await wait_for_page(
+                changed, lambda: sum(observed_interest(t) for _, t in subscriptions),
+                len(subscriptions), publish, interest_snapshot, seconds=timeout)
+            result = interest_snapshot()
+            logging.getLogger(__name__).info(
+                'IB interest batch requested=%d observed=%d first_ms=%s released_ms=%s elapsed_ms=%d',
+                len(subscriptions), len(result.quotes), first_ms, released_ms, round((loop.time()+timeout-deadline)*1000))
+            return result
         else:
             await wait_until(books_ready, deadline)
         # BBO can precede generic OI/volume callbacks. Let research hydration
@@ -162,14 +184,6 @@ async def read_snapshot(ib, request, contracts, *, timeout, closed=frozenset(), 
             sides = ticks[id(ticker)]
             native = greeks.observation(req_id, binding, ticker.marketDataType)
             metrics = observations[id(ticker)]
-            if open_interest_only:
-                if not observed_interest(ticker):
-                    missing.append(binding.canonical_id)
-                    continue
-                # Generic tick 101 arrives independently of the option price.
-                # A zero for this contract's own right is an observation.
-                sides, native = {}, None
-                metrics = {key: metrics[key] for key in ('oi', 'oi_observed_at')}
             quote = quote_from_sides(binding, ticker, sides, request, received=received,
                 native_greeks=native, observations=metrics)
             if quote is None:

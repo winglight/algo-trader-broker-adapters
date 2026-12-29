@@ -248,6 +248,7 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         await self._supervisor.start()
 
     async def close(self) -> None:
+        self._option_display_reads.close()
         if getattr(self, "_option_event_binding", None) is not None:
             self.set_option_event_handler(self._option_event_binding, None)
         await self._supervisor.stop()
@@ -256,12 +257,14 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         await self._client.connect()
 
     async def disconnect(self, reason: str | None = None) -> None:
+        self._option_display_reads.close()
         self._option_volume_connection.close()
         if getattr(self, "_option_event_binding", None) is not None:
             self.set_option_event_handler(self._option_event_binding, None)
         await self._client.disconnect(reason=reason)
 
     async def reconnect(self, *, reason: str | None = None) -> None:
+        self._option_display_reads.close()
         self._option_volume_connection.close()
         await self._client.reconnect(reason=reason)
 
