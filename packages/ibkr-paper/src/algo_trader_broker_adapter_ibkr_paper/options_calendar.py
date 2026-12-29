@@ -106,7 +106,22 @@ async def read_calendar(adapter, request):
         async def contract_hours(contract):
             key = contract.conId, contract.exchange
             current = cache.get(key)
-            if current is not None and timestamp(now_wire()) + timedelta(seconds=20) < current[2]:
+            now = timestamp(now_wire())
+            # _option_bound_contracts has verified this exact native identity.
+            # A fresh ContractDetails already contains the native hours. Keep
+            # its own observation time and fall back for missing date coverage.
+            binding, known, detail = adapter._option_catalog[str(contract.conId)]
+            observed = timestamp(binding.qualified_at)
+            day = request.trade_date.replace("-", "") + ":"
+            if (known is not None and known.canonical_id == binding.canonical_id
+                    and timedelta() <= now - observed < timedelta(seconds=30)
+                    and (current is None or timestamp(current[1]) < observed)
+                    and detail.timeZoneId and detail.tradingHours
+                    and any(row.startswith(day) for row in (detail.liquidHours or "").split(";"))):
+                current = cache[key] = detail, binding.qualified_at, observed + timedelta(minutes=5)
+                if len(cache) > 2048:
+                    cache.pop(next(iter(cache)))
+            if current is not None and now + timedelta(seconds=20) < current[2]:
                 return current
 
             async def fetch():

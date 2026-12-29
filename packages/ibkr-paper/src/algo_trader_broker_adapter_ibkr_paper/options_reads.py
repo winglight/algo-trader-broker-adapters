@@ -42,6 +42,9 @@ WORKBENCH_SPECULATIVE_STRIKES = 16
 OPTION_PARAMETERS_TTL = 60
 WORKBENCH_PARAMETERS_TTL = 300
 NATIVE_EXPIRY_LISTING_TTL = 90
+# A directory needs room for the remaining cohorts and the scheduled tick.
+# Shorten reuse for bulk preparation only. Never re-date a cached response.
+BULK_QUALIFICATION_REUSE = 4
 # A wildcard request streams both ladders through contractDetailsEnd. Bound
 # the lock, local slots and native I/O together below Market's 20s read limit.
 NATIVE_EXPIRY_LISTING_TIMEOUT = 15.0
@@ -413,7 +416,7 @@ class IBOptionReads:
             self._option_catalog.popitem(last=False)
         return binding
 
-    async def _option_expiry_listing(self, ib, bound, underlying, native_expiry):
+    async def _option_expiry_listing(self, ib, bound, underlying, native_expiry, *, max_age=None):
         """Reuse native metadata across strike windows, not across expiries or sessions."""
         from ib_async import Option
         from ib_async.wrapper import RequestError
@@ -426,7 +429,8 @@ class IBOptionReads:
 
         def cached():
             value = self._option_expiry_listings.get(key)
-            if value is not None and loop.time()-value[0] < NATIVE_EXPIRY_LISTING_TTL:
+            ttl = NATIVE_EXPIRY_LISTING_TTL if max_age is None else min(max_age, NATIVE_EXPIRY_LISTING_TTL)
+            if value is not None and loop.time()-value[0] < ttl:
                 self._option_expiry_listings.move_to_end(key)
                 return value[1], value[2], 0, 0, True
             return None
@@ -710,10 +714,13 @@ class IBOptionReads:
             trade_date = option_session_date(now)
             resolved, pending = {}, []
             requested = {contract.canonical_id for contract in request.contracts}
+            bulk = len(request.contracts) > 8 and len({
+                (c.key.underlying, c.key.expiry) for c in request.contracts}) == 1
+            reuse = timedelta(seconds=BULK_QUALIFICATION_REUSE if bulk else 30)
             cached = {}
             for binding, contract, _ in self._option_catalog.values():
                 if (contract.canonical_id in requested
-                        and timedelta(0) <= now - timestamp(binding.qualified_at) < timedelta(seconds=30)):
+                        and timedelta(0) <= now - timestamp(binding.qualified_at) < reuse):
                     cached.setdefault(contract.canonical_id, (binding, contract))
 
             for expected in request.contracts:
@@ -739,8 +746,25 @@ class IBOptionReads:
                 if isinstance(value, BaseException):
                     raise value
             underlyings = dict(zip(symbols, under_ids, strict=True))
-            details_by_contract = await asyncio.gather(*(self._catalog_details(ib, item.key, foreground=True)
-                                                       for item in pending), return_exceptions=True)
+            observed = None
+            if bulk and len(pending) > 8:
+                symbol, expiry = pending[0].key.underlying, pending[0].key.expiry
+                rows, observed, _, _, _ = await self._option_expiry_listing(
+                    ib, bound, symbol, expiry.replace("-", ""), max_age=BULK_QUALIFICATION_REUSE)
+                # Match the full economics, never strike alone. Multiple native
+                # identities must remain ambiguous even in a complete listing.
+                matched = {}
+                for row in rows:
+                    try:
+                        actual = contract_from_details(row, symbol, underlyings[symbol])
+                    except BrokerContractError:
+                        continue
+                    if actual.canonical_id in requested:
+                        matched.setdefault(actual.key, {})[row.contract.conId] = row
+                details_by_contract = [list(matched.get(item.key, {}).values()) for item in pending]
+            else:
+                details_by_contract = await asyncio.gather(*(self._catalog_details(ib, item.key, foreground=True)
+                                                           for item in pending), return_exceptions=True)
             for expected, details in zip(pending, details_by_contract, strict=True):
                 if isinstance(details, BaseException):
                     raise details
@@ -751,7 +775,10 @@ class IBOptionReads:
                     try:
                         actual = contract_from_details(details[0], key.underlying, underlyings[key.underlying])
                         check(actual.key == key, "IB qualification changed requested economics")
-                        binding = self._remember_contract(bound, details[0], actual)
+                        if observed is None:
+                            binding = self._remember_contract(bound, details[0], actual)
+                        else:
+                            binding = self._remember_contract(bound, details[0], actual, qualified_at=observed)
                         contract, status = actual, "EXACT"
                     except BrokerContractError:
                         pass

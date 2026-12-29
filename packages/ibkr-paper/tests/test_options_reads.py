@@ -1125,3 +1125,54 @@ def test_native_oi_and_volume_are_forwarded_without_inventing_oi_business_date(r
     assert observations['oi']==123,'Forwarding must not consume a retained observation'
     ticker.ticks=[N(tickType=own,time=started-timedelta(seconds=1),price=-1,size=888)]
     capture_observations(ticker,observations,started);assert observations['oi']==123
+
+
+@pytest.mark.asyncio
+async def test_directory_uses_one_expiry_with_native_hours_and_original_clock(monkeypatch):
+    from algo_trader_broker_sdk.options_calendar import OptionCalendarQuery
+    monkeypatch.setattr(options_reads, 'option_session_date', lambda _: '2026-11-24')
+    scope = OptionScope('options/1.0', 'a'*64, 'fixture-profile', 1, 'fixture-account', 'paper')
+    adapter = IBKRPaperAdapter({})
+    calls = []
+
+    def detail(k, identity):
+        return ContractDetails(contract=Option('QQQ', '20261125', k, 'C', 'SMART', multiplier='100',
+            currency='USD', tradingClass='QQQ', conId=identity, localSymbol=f'QQQ   261125C{k*1000:08d}'),
+            underConId=100, underSymbol='QQQ', underSecType='STK', validExchanges='SMART', minTick=.01,
+            timeZoneId='US/Eastern', liquidHours='20261124:0930-20261124:1615',
+            tradingHours='20261124:0930-20261124:1615')
+
+    details = [detail(k, k) for k in range(450, 500)]
+    contracts = tuple(options_reads.contract_from_details(d, 'QQQ', 100) for d in details)
+
+    async def lookup(instrument):
+        calls.append(instrument)
+        assert not instrument.strike and instrument.lastTradeDateOrContractMonth == '20261125'
+        return details
+
+    async def connection(_, operation):
+        return await operation(SimpleNamespace(reqContractDetailsAsync=lookup), SimpleNamespace(scope=scope))
+
+    async def underlying(ib, symbol):
+        return 100
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_underlying', underlying)
+    request = QualificationRequest(**asdict(scope), contracts=contracts)
+    batch = await adapter.qualify_option_contracts(request)
+    bindings = tuple(r.binding for r in batch.results)
+    assert len({b.qualified_at for b in bindings}) == 1
+    query = OptionCalendarQuery(**asdict(scope), bindings=bindings, trade_date='2026-11-24')
+    calendar = await adapter.option_calendar(query)
+    assert len(calendar.sessions) == 50 and calendar.observed_at == bindings[0].qualified_at
+    assert (await adapter.qualify_option_contracts(request)).results == batch.results
+    assert len(calls) == 1
+    # Inventory discovery can still reuse the listing. A directory cannot
+    # renew the old clock or silently bind ambiguous or missing strikes.
+    monkeypatch.setattr(options_reads, 'BULK_QUALIFICATION_REUSE', 0)
+    details.pop()
+    details.append(detail(450, 998))
+    batch = await adapter.qualify_option_contracts(request)
+    assert len(calls) == 2
+    assert batch.results[0].status == 'AMBIGUOUS' and batch.results[-1].status == 'NOT_FOUND'
+    assert all(r.status == 'EXACT' for r in batch.results[1:-1])
