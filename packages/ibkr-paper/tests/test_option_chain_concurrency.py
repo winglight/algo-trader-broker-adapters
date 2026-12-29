@@ -571,11 +571,11 @@ async def test_dense_expiry_joins_both_rights_before_paging(monkeypatch, missing
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('result', ['zero', 'positive', 'empty', 'wrong_date', 'duplicate'])
-async def test_daily_rth_volume_is_bound_to_the_exact_exchange_date(monkeypatch, result):
-    from datetime import date
+@pytest.mark.parametrize('recovery', [False, True])
+async def test_sparse_bar_window_keeps_only_the_requested_session(monkeypatch, recovery):
+    from datetime import timedelta
     adapter, ib = IBKRPaperAdapter({}), IB()
-    query = replace(history(1), timeframe='1Day', limit=1, prefer_closed_reference=True)
+    query = replace(history(1), prefer_closed_reference=recovery)
 
     async def connection(_, operation):
         return await operation(ib, SimpleNamespace(native_account_ref='test'))
@@ -584,24 +584,45 @@ async def test_daily_rth_volume_is_bound_to_the_exact_exchange_date(monkeypatch,
         return await operation(ib)
 
     def send(req_id, contract, until, duration, interval, kind, rth, *args):
-        assert (duration, interval, kind, rth) == ('1 D', '1 day', 'TRADES', True)
-        row = SimpleNamespace(date=date(2025, 12, 2 if result == 'wrong_date' else 1),
-            open=1, close=1, high=1, low=1, volume=0 if result == 'zero' else 7)
-        settle_request(ib.wrapper, req_id, [] if result == 'empty' else [row] * (2 if result == 'duplicate' else 1))
+        assert (duration, interval, kind, rth) == ('1 W' if recovery else '1 D', '15 mins', 'TRADES', True)
+        settle_request(ib.wrapper, req_id, [SimpleNamespace(date=timestamp(query.time_from) - timedelta(days=days),
+            open=1, close=1, high=1, low=1, volume=days+7) for days in (3, 0)])
 
     monkeypatch.setattr(adapter, '_option_read', connection)
     monkeypatch.setattr(adapter, '_option_bound_contracts', lambda _: [Option('SPY', '20991218', 500, 'C', conId=1)])
     monkeypatch.setattr(adapter._option_volume_connection, 'run', read)
     monkeypatch.setattr(ib.client, 'getReqId', lambda: 42)
     monkeypatch.setattr(ib.client, 'reqHistoricalData', send)
-    if result in ('duplicate', 'wrong_date'):
-        with pytest.raises(BrokerContractError, match='session date'):
-            await adapter.option_history(query)
-        return
     page = await adapter.option_history(query)
-    assert page.complete and page.source == 'IBKR_NATIVE_RTH_DAY'
-    if result == 'empty':
-        assert not page.bars and page.coverage == 'UNAVAILABLE'
-    else:
-        assert page.coverage == 'COMPLETE' and len(page.bars) == 1
-        assert page.bars[0].time == query.time_from and page.bars[0].volume == (0 if result == 'zero' else 7)
+    assert page.complete and len(page.bars) == 1
+    assert page.bars[0].time == query.time_from and page.bars[0].volume == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['valid', 'outside', 'empty', 'full'])
+async def test_empty_trade_history_checks_reverse_without_inventing_zero(monkeypatch, case):
+    adapter, ib = IBKRPaperAdapter({}), IB()
+    query = replace(history(1), data_kind='TRADE', prefer_closed_reference=True)
+
+    async def connection(_, operation):
+        return await operation(ib, SimpleNamespace(native_account_ref='test'))
+
+    def ticks(req_id, contract, begin, end, count, kind, rth, *args):
+        adapter._option_history_next = 0
+        assert (count, kind) == (1000, 'TRADES')
+        if begin:
+            assert not end and not rth
+            settle_request(ib.wrapper, req_id, [])
+        else:
+            assert end == '20251201-21:00:00' and rth
+            at = timestamp(query.time_from if case != 'outside' else query.time_to)
+            settle_request(ib.wrapper, req_id, [SimpleNamespace(time=at, price=1, size=3)]
+                           * {'empty':0, 'full':1000}.get(case, 2))
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_bound_contracts', lambda _: [Option('SPY', '20991218', 500, 'C', conId=1)])
+    monkeypatch.setattr(ib.client, 'getReqId', iter([42, 43]).__next__)
+    monkeypatch.setattr(ib.client, 'reqHistoricalTicks', ticks)
+    page = await adapter.option_history(query)
+    assert page.complete and len(page.trades) == (2 if case == 'valid' else 0)
+    assert page.coverage == ('COMPLETE' if case == 'valid' else 'UNAVAILABLE')
