@@ -39,3 +39,42 @@ def test_filled_label_never_overrides_exact_command_or_native_identity(field,val
         assert result.status == 'SUBMISSION_UNKNOWN' and result.parent_order_ref is None
     else:
         with pytest.raises(BrokerContractError):acknowledgement(request,order,[record])
+
+
+@pytest.mark.parametrize('change', [None, 'side', 'price', 'parent', 'intent', 'wrong-status', 'incomplete'])
+def test_repeated_bag_close_echo_needs_matching_native_statuses_and_exact_legs(change):
+    from copy import deepcopy
+    request, order, record = fixture(combo=True)
+    for leg in request.legs:
+        leg.position_effect = 'CLOSE'
+    order.openClose = 'C'
+    record.update(order_id=42)
+    record['order'].update(openClose='C', whatIf=False, modelCode='')
+    frames = [deepcopy(record) for _ in range(4)]
+    for i, row in enumerate(frames):
+        row['state']['status'] = 'PreSubmitted' if i < 2 else 'Submitted'
+        if i % 2:
+            row['kind'] = 'orderStatus'
+            row['state'].update(permId=123, clientId=3, orderId=42)
+        else:
+            row['contract']['comboLegs'].reverse()
+    frames[2]['order']['openClose'] = 'O'
+    if change is None:
+        ack = acknowledgement(request, order, frames)
+        assert ack.status == 'ACKNOWLEDGED' and ack.filled_groups == 0
+        assert frames[2]['order']['openClose'] == 'O'
+        return
+    if change == 'side':
+        frames[2]['contract']['comboLegs'][0]['action'] = 'BUY'
+    elif change == 'price':
+        frames[2]['order']['lmtPrice'] = 8
+    elif change == 'parent':
+        frames[2]['order']['permId'] = 124
+    elif change == 'intent':
+        request.legs[0].position_effect = 'OPEN'
+    elif change == 'wrong-status':
+        frames[3]['state']['clientId'] = 4
+    elif change == 'incomplete':
+        frames.pop()
+    with pytest.raises(BrokerContractError):
+        acknowledgement(request, order, frames)

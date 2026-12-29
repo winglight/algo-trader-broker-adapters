@@ -213,8 +213,8 @@ class IBOptionOrders:
         raise BrokerCapabilityError("IB option submissions require the Runner gate", code="BROKER_SUBMISSION_GUARD_REQUIRED")
 
     async def decode_option_event(self, event, resolve_contract, resolve_order=None):
-        if event.source == "IB_OPTION_CALLBACK":
-            from .options_events import decode
+        from .options_events import COMMISSION_SOURCE, SOURCE, decode
+        if event.source in {SOURCE, COMMISSION_SOURCE}:
             return await decode(event, resolve_contract)
         check(event.source == "IB_OPTION_SUBMISSION", "IB option source is not implemented")
         try:
@@ -377,9 +377,40 @@ _NATIVE_STATES = {"Submitted": "ACKNOWLEDGED", "PreSubmitted": "ACKNOWLEDGED", "
                       "Cancelled": "CANCELED", "ApiCancelled": "CANCELED"}
 
 
+def _repeated_close_echo(request, prepared, records, index):
+    """A repeated BAG openOrder can reset the parent flag to IB's default O.
+
+    Only accept that echo between an explicit C and a corroborating C
+    orderStatus for the same permanent order. The caller validates the
+    complete command and leg vector of every frame, including the echo.
+    """
+    echo = records[index]
+    if (prepared.openClose != "C" or len(request.legs) < 2
+            or index == 0 or index + 1 >= len(records)
+            or not all(leg.position_effect == "CLOSE" for leg in request.legs)
+            or echo["kind"] != "openOrder" or echo["order"]["openClose"] != "O"
+            or echo["state"]["status"] != "Submitted"):
+        return False
+    perm = echo["order"]["permId"]
+    if type(perm) is not int or perm <= 0:
+        return False
+    for row in records:
+        if (row["kind"] not in {"openOrder", "orderStatus"} or row["order"]["permId"] != perm
+                or row["order"].get("whatIf") is not False or row["order"].get("modelCode") != ""
+                or row["order_id"] != prepared.orderId):
+            return False
+    prior, following = records[index - 1], records[index + 1]
+    return (prior["kind"] == following["kind"] == "orderStatus"
+            and prior["order"]["openClose"] == following["order"]["openClose"] == "C"
+            and prior["state"]["status"] == "PreSubmitted"
+            and following["state"]["status"] == echo["state"]["status"]
+            and all(row["state"][key] == row["order"][key] for row in (prior, following)
+                    for key in ("permId", "clientId", "orderId")))
+
+
 def acknowledgement(request, prepared_order, records):
     parent, status = None, "SUBMISSION_UNKNOWN"
-    for record in records:
+    for index, record in enumerate(records):
         if record["kind"] == "error":
             if record["code"] == 201:
                 status = "REJECTED"
@@ -389,7 +420,9 @@ def acknowledgement(request, prepared_order, records):
               and order["orderId"] == prepared_order.orderId and order["clientId"] == prepared_order.clientId
               and Decimal(str(order["totalQuantity"])) == request.groups
               and Decimal(order["lmtPrice"]) == Decimal(str(prepared_order.lmtPrice))
-              and order["action"] == prepared_order.action and matches_open_close(order["openClose"], prepared_order.openClose),
+              and order["action"] == prepared_order.action
+              and (matches_open_close(order["openClose"], prepared_order.openClose)
+                   or _repeated_close_echo(request, prepared_order, records, index)),
               "IB acknowledgement changed the prepared command")
         check(order["orderType"] == "LMT" and order["tif"] == "DAY" and order["outsideRth"] is prepared_order.outsideRth,
               "IB acknowledgement changed its order policy")

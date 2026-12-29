@@ -1041,6 +1041,11 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
             fills.extend(fact.executions)
             fees.extend(fact.fees)
         assert len(fills) == len(fees) == 4
+        commissions = [event for event in evidence if event.source == "IB_OPTION_COMMISSION"]
+        assert len(commissions) == 4
+        assert all(json.loads(event.raw_payload)['kind'] == 'commissionReport' for event in commissions)
+        with pytest.raises(BrokerContractError):
+            await adapter.decode_option_event(replace(commissions[0], native_event_id="other"), resolve)
         unique = {fill.execution_id: fill for fill in fills}
         assert len(unique) == 4 and [fill.price for fill in unique.values()] == ["1.25", "1.25", "2.25", "1.24"]
         assert [fill.contracts for fill in unique.values()] == [2, 1, 1, 2]

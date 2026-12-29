@@ -19,6 +19,7 @@ from .options_reads import native_decimal, now_wire
 
 LOG = logging.getLogger(__name__)
 SOURCE = "IB_OPTION_CALLBACK"
+COMMISSION_SOURCE = "IB_OPTION_COMMISSION"
 STATUS = {"Submitted": "ACKNOWLEDGED", "PreSubmitted": "ACKNOWLEDGED", "Filled": "FILLED",
           "PendingCancel": "CANCEL_PENDING", "Cancelled": "CANCELED", "ApiCancelled": "CANCELED"}
 
@@ -106,7 +107,16 @@ class IBOptionEventStream:
                     if len(self.orders) > 2048:
                         self.orders.popitem(last=False)
             native_id = payload.get("execution", {}).get("execId") if isinstance(payload.get("execution"), dict) else None
-            self.pending.append(OptionRawEvent(self.bound.scope, SOURCE, raw, native_id, delivery='PUSH'))
+            # Only a fee for a previously captured OPT execution has no
+            # possible order/quantity effect. Keep unidentified frames on
+            # the ordinary evidence path, including unassociated reports.
+            source = SOURCE
+            if (kind == 'commissionReport' and native_id and native_id in self.executions
+                    and native['report'].get('execId') == native_id
+                    and native['execution'].get('acctNumber') == self.bound.native_account_ref
+                    and native['contract'].get('secType') == 'OPT'):
+                source = COMMISSION_SOURCE
+            self.pending.append(OptionRawEvent(self.bound.scope, source, raw, native_id, delivery='PUSH'))
             if self.failure is None and (self.task is None or self.task.done()):
                 self.task = asyncio.create_task(self.drain())
         except Exception as exc:
@@ -203,11 +213,14 @@ async def decode(event, resolve):
 
 async def interpret(event, resolve):
     from .settings import native_account_is_exact
-    check(event.source == SOURCE and event.scope.environment in {"paper", "live"}, "Unsupported IB callback source")
+    check(event.source in {SOURCE, COMMISSION_SOURCE} and event.scope.environment in {"paper", "live"}, "Unsupported IB callback source")
     raw = json.loads(event.raw_payload)
     native_account = raw["native_account_ref"]
     check(native_account_is_exact(native_account), "IB callback requires an exact native account reference")
     kind = raw["kind"]
+    if event.source == COMMISSION_SOURCE:
+        check(kind == "commissionReport" and raw["contract"]["secType"] == "OPT"
+              and event.native_event_id == raw["execution"]["execId"], "IB commission source changed its execution")
     if kind in {"openOrder", "completedOrder", "orderStatus"}:
         order, contract, state = raw["order"], raw["contract"], raw["state"]
         check(order["account"] == native_account and contract["secType"] in {"OPT", "BAG"}
