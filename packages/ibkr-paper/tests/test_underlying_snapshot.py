@@ -78,3 +78,34 @@ async def test_timeout_and_cancellation_release_only_owned_request(monkeypatch, 
     assert canceled == [1000] and market_data(ib.wrapper) == {900: existing}
     assert market_contracts(ib.wrapper) == {900: contract}
     assert len(ib.errorEvent) == initial_handlers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('deferred', [False, True])
+@pytest.mark.parametrize('code,reason', [(354, 'broker_market_data_not_subscribed'),
+                                         (10197, 'screener_market_data_competing_session')])
+async def test_stock_rejection_is_immediate_and_request_scoped(monkeypatch, code, reason, deferred):
+    from algo_trader_broker_adapter_ibkr_paper.exceptions import IBMarketDataError
+    ib, contract = IB(), Stock('SPY', 'SMART', 'USD', conId=100)
+    initial_handlers = len(ib.errorEvent)
+    canceled = []
+    monkeypatch.setattr(ib.client, 'getReqId', lambda: 1000)
+    monkeypatch.setattr(ib.client, 'cancelMktData', canceled.append)
+
+    def subscribe(req_id, *_):
+        ib.errorEvent.emit(900, 10197, 'No market data during competing live session', contract)
+        if deferred:
+            asyncio.get_running_loop().call_soon(ib.errorEvent.emit, req_id, code, 'rejected', contract)
+        else:
+            ib.errorEvent.emit(req_id, code, 'rejected', contract)
+
+    monkeypatch.setattr(ib.client, 'reqMktData', subscribe)
+    client = IBAsyncClient(IBGatewaySettings())
+    async def run(fn): return await fn(ib)
+    monkeypatch.setattr(client, '_run_with_ib_async', run)
+    with pytest.raises(IBMarketDataError) as caught:
+        await asyncio.wait_for(client.request_market_snapshot(contract, snapshot_timeout=10), .5)
+    assert caught.value.code == reason
+    assert caught.value.details['nativeCode'] == code
+    assert canceled == [1000] and not market_data(ib.wrapper)
+    assert len(ib.errorEvent) == initial_handlers

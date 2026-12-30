@@ -1248,7 +1248,8 @@ class IBAsyncClient:
             timeout = float(snapshot_timeout or getattr(self._settings, "historical_timeout", 15.0) or 15.0)
             if contract.secType == 'STK' and not generic_tick_list:
                 from .underlying_quotes import read_stock_snapshot
-                return await read_stock_snapshot(ib, contract, timeout=timeout, serialize=_ticker_to_snapshot)
+                return await read_stock_snapshot(ib, contract, timeout=timeout, serialize=_ticker_to_snapshot,
+                                                 competing_error=self._is_competing_live_session_error)
             ticker: Any | None = None
             req_tickers = getattr(ib, "reqTickersAsync", None)
             if callable(req_tickers) and not generic_tick_list:
@@ -1322,6 +1323,9 @@ class IBAsyncClient:
             return _ticker_to_snapshot(ticker, contract=contract)
 
         async def fetch(ib: IB) -> dict[str, Any]:
+            # The finite stock reader owns its reqId and handles native errors itself.
+            if contract.secType == 'STK' and not generic_tick_list:
+                return await fetch_snapshot(ib)
             error_event = getattr(ib, "errorEvent", None)
             loop = asyncio.get_running_loop()
             competing_error: asyncio.Future[tuple[int | None, str]] = loop.create_future()

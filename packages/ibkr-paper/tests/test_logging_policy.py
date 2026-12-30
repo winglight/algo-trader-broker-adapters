@@ -76,3 +76,19 @@ def test_native_logging_installs_once_and_keeps_unrelated_errors():
         assert all(policy.filter(foreign) for policy in first)
     finally:
         logger.filters[:]=saved
+
+
+def test_only_explicit_hmds_empty_pages_are_informational():
+    from algo_trader_broker_adapter_ibkr_paper.logging_policy import install_native_logging
+    logger = logging.getLogger("ib_async.wrapper")
+    install_native_logging()
+    empty = "Historical Market Data Service error message:HMDS query returned no data: SPY@SMART Trades"
+    for code, message, level in [
+        (162, empty, logging.INFO),
+        (354, empty, logging.ERROR),
+        (162, "No market data permissions", logging.ERROR),
+        (162, "Pacing violation: " + empty, logging.ERROR),
+    ]:
+        record = _record(f"Error {code}, reqId 184: {message}")
+        assert logger.filter(record)
+        assert (record.levelno, record.levelname) == (level, logging.getLevelName(level))

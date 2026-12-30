@@ -237,6 +237,22 @@ import threading
 import time
 
 
+class IBHistoricalEmptyPageFilter(logging.Filter):
+    """IB reports completed empty history pages using the shared error code 162."""
+
+    empty_page = re.compile(
+        r"Error 162, reqId \d+: (?:Historical Market Data Service error message:\s*)?"
+        r"HMDS query returned no data:", re.IGNORECASE,
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (record.name == "ib_async.wrapper" and record.levelno == logging.ERROR
+                and not record.exc_info and self.empty_page.match(record.getMessage())):
+            record.levelno = logging.INFO
+            record.levelname = "INFO"
+        return True
+
+
 _SCANNER_CANCELLED = re.compile(
     r"Error\s+162,\s*reqId\s+(-?\d+):.*API scanner subscription cancelled",
     re.IGNORECASE,
@@ -294,7 +310,8 @@ def install_native_logging():
     """Install policies on their emitting native loggers, once per process."""
     groups = {
         "ib_async.wrapper": (IBError300Filter, IBHistoricalCancelFilter,
-            IBHistoricalNotFoundFilter, IBWrapperInfoFilter, IBExpectedScannerCancellationFilter),
+            IBHistoricalNotFoundFilter, IBWrapperInfoFilter, IBExpectedScannerCancellationFilter,
+            IBHistoricalEmptyPageFilter),
         "ib_async.ib": (IBCancelMktDepthFilter,),
         "ib_async.client": (IBCancelledConnectionFilter,),
     }
