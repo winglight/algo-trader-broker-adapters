@@ -1,6 +1,7 @@
 """Bounded native intraday bars and historical ticks; never archive coverage."""
 
 import asyncio
+import logging
 from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
@@ -18,6 +19,13 @@ from .options_quotes import size
 BAR_SIZES = {**{f"{n}Min": f"{n} min" + ("s" if n != 1 else "") for n in (1, 2, 3, 5, 10, 15, 20, 30)},
              **{f"{n}Hour": f"{n} hour" + ("s" if n != 1 else "") for n in (1, 2, 3, 4, 8)}}
 SESSION_VOLUME_TIMEOUT = 3.25
+SESSION_RECOVERY_TIMEOUT = 1.75
+SPARSE_TICK_TIMEOUT = 2.25
+LOG = logging.getLogger(__name__)
+
+
+class _TickWaitExpired(TimeoutError):
+    """Only a wait on an unanswered historical tick request can be reversed."""
 
 
 def wire(at):
@@ -49,7 +57,8 @@ def sparse_session(request, start, end):
             and session_bars(replace(request, data_kind='BAR'), start, end))
 
 
-async def native_page(adapter, ib, contract, request, start, end, *, rth=False, backwards=False):
+async def native_page(adapter, ib, contract, request, start, end, *, rth=False, backwards=False,
+                      exact_window=False):
     from ib_async.wrapper import RequestError
     # IB's small-bar pacing rules apply to bars <=30s. Session bars have
     # their own connection-wide bound and still use the client's send queue.
@@ -67,8 +76,10 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
     try:
         if request.data_kind == "BAR":
             until = end.replace(microsecond=0) + (timedelta(seconds=1) if end.microsecond else timedelta())
-            ib.client.reqHistoricalData(req_id, contract, until.strftime("%Y%m%d-%H:%M:%S"),
-                "1 W" if sparse_session(request, start, end) else "1 D",
+            duration = "1 W" if sparse_session(request, start, end) else "1 D"
+            if exact_window:
+                duration = f"{int((end - start).total_seconds())} S"
+            ib.client.reqHistoricalData(req_id, contract, until.strftime("%Y%m%d-%H:%M:%S"), duration,
                 BAR_SIZES[request.timeframe], "TRADES", rth, 2, False, [])
         elif backwards:
             ib.client.reqHistoricalTicks(req_id, contract, "", end.strftime("%Y%m%d-%H:%M:%S"),
@@ -80,11 +91,20 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
             return bool(errors) and all(code == 162 and "hmds query returned no data:" in message.lower()
                                         for code, message in errors)
         try:
-            timeout = min(SESSION_VOLUME_TIMEOUT, adapter._qualification_timeout) if rth else adapter._qualification_timeout
+            timeout = adapter._qualification_timeout
+            if rth:
+                timeout = min(SESSION_RECOVERY_TIMEOUT if exact_window else SESSION_VOLUME_TIMEOUT, timeout)
+            elif request.data_kind == 'TRADE' and sparse_session(request, start, end):
+                timeout = min(SPARSE_TICK_TIMEOUT, timeout)
             # Keep the native registration until cleanup can cancel the bar request.
             rows = await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError as exc:
+            check(not errors, f"IB option history failed: {errors[0][0]}" if errors else "Invalid history response")
+            if future.done():
+                raise  # A socket failure is not a silent native wait.
             if not rth:
+                if request.data_kind == 'TRADE' and sparse_session(request, start, end):
+                    raise _TickWaitExpired from exc
                 raise
             raise BrokerConnectionError('IBKR did not complete the session volume read.',
                 details={'resource_kind':'OPTION_HISTORY', 'error_type':'TimeoutError',
@@ -108,6 +128,46 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
                 ib.client.cancelHistoricalData(req_id)
         finally:
             finish_request(ib.wrapper, req_id)
+
+
+async def session_page(adapter, ib, account, contract, request, start, end):
+    """One paced second attempt on the original socket, inside the caller's six seconds."""
+    pool = adapter._option_volume_connection
+    generation = pool.generation
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    original = None
+
+    async def first(connection):
+        nonlocal original
+        original = connection
+        return await native_page(adapter, connection, contract, request, start, end, rth=True)
+
+    async def exact(connection):
+        if connection is not original or generation != pool.generation:
+            raise BrokerConnectionError("Option history connection changed during recovery")
+        return await native_page(adapter, connection, contract, request, start, end,
+                                 rth=True, exact_window=True)
+
+    try:
+        return await pool.run(ib, account, first)
+    except BrokerConnectionError as exc:
+        # The workbench already gives the explicit week probe only four seconds.
+        # Never retry broker refusals, disconnects or changes of account.
+        if (exc.details.get('operation') != 'OPTION_SESSION_VOLUME'
+                or sparse_session(request, start, end) or generation != pool.generation):
+            raise
+        deadline = started + min(5.1, adapter._qualification_timeout)
+        if deadline - loop.time() < .25:
+            raise
+        try:
+            async with asyncio.timeout_at(deadline):
+                rows = await pool.run(ib, account, exact)
+        except TimeoutError:
+            raise exc from None
+        LOG.info("IB option session history recovered window_seconds=%d native_rows=%d elapsed_ms=%d",
+                 (end-start).total_seconds(), len(rows), round(1000*(loop.time()-started)))
+        return rows
 
 
 def normalize(row, request, canonical_id, at):
@@ -176,14 +236,16 @@ async def read_history(adapter, request):
                 if expiry < datetime.now(ZoneInfo("America/New_York")).date():
                     raise BrokerCapabilityError("IB does not provide expired option history", code="EXPIRED_OPTION_HISTORY_UNAVAILABLE")
                 chunk_end = min(position + timedelta(days=1), end)
+                stalled = None
                 if rth:
-                    async def read_volume(history_ib):
-                        return await native_page(adapter, history_ib, contract, request, position, chunk_end, rth=True)
-                    rows = await adapter._option_volume_connection.run(ib, bound.native_account_ref, read_volume)
+                    rows = await session_page(adapter, ib, bound.native_account_ref, contract, request, position, chunk_end)
                 else:
-                    rows = await native_page(adapter, ib, contract, request, position, chunk_end)
+                    try:
+                        rows = await native_page(adapter, ib, contract, request, position, chunk_end)
+                    except _TickWaitExpired as exc:
+                        stalled, rows = exc, []
                 if not rows and request.data_kind == 'TRADE' and sparse_session(request, start, end):
-                    # Only an empty first page can use the reverse probe.
+                    # Only a sparse first page can use the reverse probe.
                     # A full 1000-tick page might cut off earlier trades, so
                     # never publish it as the total. Keep other sessions out.
                     reverse = await native_page(adapter, ib, contract, request, start, end, backwards=True)
@@ -195,6 +257,8 @@ async def read_history(adapter, request):
                                        for row in reverse)
                         return OptionHistoryPage("TRADE", (), (), trades, None, True,
                             "COMPLETE", "IBKR_NATIVE_HISTORICAL", now_wire())
+                if stalled is not None:
+                    raise stalled  # Missing reverse evidence cannot turn a timeout into an empty page.
                 observed = []
                 previous = None
                 for row in rows:

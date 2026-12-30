@@ -20,6 +20,10 @@ class OptionVolumeConnection:
         self._users = 0
         self._next_send = 0.0
 
+    @property
+    def generation(self):
+        return self._generation
+
     def close(self):
         self._generation += 1
         self._next_send = 0.0

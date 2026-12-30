@@ -626,3 +626,107 @@ async def test_empty_trade_history_checks_reverse_without_inventing_zero(monkeyp
     page = await adapter.option_history(query)
     assert page.complete and len(page.trades) == (2 if case == 'valid' else 0)
     assert page.coverage == ('COMPLETE' if case == 'valid' else 'UNAVAILABLE')
+
+@pytest.fixture
+def session_reader(monkeypatch):
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+
+    adapter, ib = IBKRPaperAdapter({}), IB()
+    cancelled, paced = [], []
+
+    async def connection(_, operation):
+        return await operation(ib, SimpleNamespace(native_account_ref='owner'))
+
+    async def read(active, account, operation):
+        assert active is ib and account == 'owner'
+        paced.append(account)
+        return await operation(ib)
+
+    monkeypatch.setattr(adapter, '_option_read', connection)
+    monkeypatch.setattr(adapter, '_option_bound_contracts', lambda _: [Option('SPY', '20991218', 500, 'C', conId=1)])
+    monkeypatch.setattr(adapter._option_volume_connection, 'run', read)
+    monkeypatch.setattr(ib.client, 'getReqId', count(41).__next__)
+    monkeypatch.setattr(ib.client, 'cancelHistoricalData', cancelled.append)
+    monkeypatch.setattr(options_history, 'SESSION_VOLUME_TIMEOUT', .015)
+    monkeypatch.setattr(options_history, 'SPARSE_TICK_TIMEOUT', .015)
+    return adapter, ib, cancelled, paced
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('close,seconds', [('21:00', 23400), ('21:15', 24300), ('18:00', 12600), ('18:15', 13500)])
+async def test_timeout_cancels_before_paced_exact_session_read(monkeypatch, session_reader, close, seconds):
+    adapter, ib, cancelled, paced = session_reader
+    q = replace(history(1), time_to=f'2025-12-01T{close}:00Z')
+    sent = []
+
+    def bars(req_id, contract, end, duration, interval, what, rth, *_):
+        assert (contract.conId, interval, what, rth) == (1, '15 mins', 'TRADES', True)
+        sent.append((req_id, duration, end))
+        if req_id == 42:
+            assert cancelled == [41] and 41 not in requests(ib.wrapper)
+            settle_request(ib.wrapper, req_id, [
+                SimpleNamespace(date=timestamp(at), open=1, close=1, high=1, low=1, volume=n)
+                for at, n in [(q.time_from, 7), (q.time_to, 99)]])
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalData', bars)
+    page = await adapter.option_history(q)
+    assert [(i, d) for i, d, _ in sent] == [(41, '1 D'), (42, f'{seconds} S')]
+    assert sent[0][2] == sent[1][2] and len(paced) == 2
+    assert page.complete and [bar.volume for bar in page.bars] == [7]
+    assert not requests(ib.wrapper) and adapter._option_session_bar_slots._value == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['timeout', 'permission', 'cancel', 'changed'])
+async def test_volume_recovery_never_masks_failed_or_obsolete_read(monkeypatch, session_reader, failure):
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+    adapter, ib, cancelled, paced = session_reader
+    monkeypatch.setattr(options_history, 'SESSION_RECOVERY_TIMEOUT', .015)
+
+    def send(req_id, *_):
+        if failure == 'permission':
+            ib.errorEvent.emit(req_id, 162, 'No market data permissions')
+            settle_request(ib.wrapper, req_id, [])
+        if failure == 'changed':
+            adapter._option_volume_connection.close()
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalData', send)
+    task = asyncio.create_task(adapter.option_history(history(1)))
+    if failure == 'cancel':
+        await asyncio.sleep(0)
+        task.cancel()
+    with pytest.raises({'permission': BrokerContractError, 'cancel': asyncio.CancelledError}.get(
+            failure, BrokerConnectionError)) as caught:
+        await task
+    if failure == 'timeout':
+        assert caught.value.details['operation'] == 'OPTION_SESSION_VOLUME'
+        assert cancelled == [41, 42]
+    assert len(paced) == (2 if failure == 'timeout' else 1)
+    assert not requests(ib.wrapper) and adapter._option_session_bar_slots._value == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['valid', 'empty', 'full', 'outside', 'timeout'])
+async def test_sparse_trade_timeout_requires_independent_complete_reverse_evidence(monkeypatch, session_reader, case):
+    adapter, ib, _, paced = session_reader
+    q = replace(history(1), data_kind='TRADE', prefer_closed_reference=True)
+    sent = []
+
+    def ticks(req_id, contract, begin, end, count, kind, rth, *_):
+        adapter._option_history_next = 0
+        sent.append(req_id)
+        if req_id == 42:
+            assert not begin and end == '20251201-21:00:00' and rth and count == 1000
+            if case != 'timeout':
+                at = timestamp(q.time_to if case == 'outside' else q.time_from)
+                settle_request(ib.wrapper, req_id, [SimpleNamespace(time=at, price=1, size=2)]
+                               * {'empty': 0, 'full': 1000}.get(case, 1))
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalTicks', ticks)
+    if case == 'valid':
+        page = await adapter.option_history(q)
+        assert page.complete and [t.contracts for t in page.trades] == [2]
+    else:
+        with pytest.raises(TimeoutError):
+            await adapter.option_history(q)
+    assert sent == [41, 42] and not requests(ib.wrapper) and not paced
