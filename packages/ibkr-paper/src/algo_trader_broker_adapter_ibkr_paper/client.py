@@ -14,7 +14,7 @@ import random
 import weakref
 from collections import defaultdict, deque
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, TypeVar, Generic
@@ -157,6 +157,9 @@ def _parse_ib_datetime_input(value: str) -> datetime | None:
     return None
 
 
+_SETTLEMENT_TAGS = frozenset({"SettledCash", "UnsettledCash", "AvailableFunds"})
+
+
 @dataclass(slots=True)
 class AccountSummaryItem:
     """Account summary entry returned by IB."""
@@ -165,6 +168,8 @@ class AccountSummaryItem:
     tag: str
     value: str
     currency: str | None
+    observed_at: str | None = field(default=None, metadata={"omit_if_none": True})
+    source: str | None = field(default=None, metadata={"omit_if_none": True})
 
 
 @dataclass(slots=True)
@@ -334,6 +339,8 @@ class IBAsyncClient:
         self._commission_report_listener: Callable[..., None] | None = None
         self._position_listener: Callable[..., None] | None = None
         self._account_value_listener: Callable[..., None] | None = None
+        self._cash_summary_listener: Callable[..., None] | None = None
+        self._cash_observations: dict[tuple[str, str, str | None], AccountSummaryItem] = {}
         self._account_summary_load: tuple[IB, asyncio.Task] | None = None
         self._pnl_listener: Callable[[Any], None] | None = None
         self._pnl_subscription_lock = asyncio.Lock()
@@ -909,6 +916,8 @@ class IBAsyncClient:
             # The first read waits for the native subscription's complete
             # image. Later reads use its live cache without starting another
             # request. Cancellation of a caller leaves the shared load intact.
+            if self._ib is ib:
+                self._install_account_listeners(ib)
             pending = self._account_summary_load
             if pending is None or pending[0] is not ib:
                 task = asyncio.create_task(ib.accountSummaryAsync())
@@ -917,9 +926,21 @@ class IBAsyncClient:
             else:
                 task = pending[1]
             await asyncio.shield(task)
+            # Keep per-field clocks from the original subscription across cache reads.
+            # A cache row without a matching callback has no usable observation time.
+            observed = {
+                key: row for key, row in self._cash_observations.items()
+                if self._ib is ib and not self._upstream_lost and key[0] == target
+            }
             items: list[AccountSummaryItem] = []
             for entry in ib.wrapper.acctSummary.values():
                 if entry.account != target:
+                    continue
+                cash = observed.pop((entry.account, entry.tag, entry.currency), None)
+                if cash is not None and (
+                    cash.source == "accountValueEvent" or cash.value == str(entry.value)
+                ):
+                    items.append(replace(cash))
                     continue
                 items.append(
                     AccountSummaryItem(
@@ -929,6 +950,8 @@ class IBAsyncClient:
                         currency=entry.currency,
                     )
                 )
+            # A ledger-only tag need not exist in the summary cache.
+            items.extend(replace(row) for row in observed.values() if row.source == "accountValueEvent")
             return items
 
         return await self._run_with_ib_async(fetch)
@@ -2984,6 +3007,20 @@ class IBAsyncClient:
             self._position_listener = None
 
     def _install_account_listeners(self, ib: IB) -> None:
+        # ib_async updates acctSummary and emits accountSummaryEvent independently
+        # of the portfolio stream. Reuse the shared subscription, never open a second one.
+        event = getattr(ib, "accountSummaryEvent", None)
+        if event is not None and self._cash_summary_listener is None:
+            def _handle_summary(value: Any) -> None:
+                if self._ib is not ib or self._upstream_lost or _safe_get(value, "tag") not in _SETTLEMENT_TAGS:
+                    return
+                item = self._account_summary_item_from_event(value)
+                if item is not None and item.account:
+                    self._remember_cash(item, "accountSummaryEvent")
+                    self._dispatch_account_summary([item])
+
+            event += _handle_summary
+            self._cash_summary_listener = _handle_summary
         if self._account_update_handler is None:
             return
         if self._account_value_listener is None:
@@ -2995,6 +3032,12 @@ class IBAsyncClient:
                         return
                     item = self._account_summary_item_from_event(*args)
                     if item is not None:
+                        if item.tag in _SETTLEMENT_TAGS:
+                            if not item.account or _safe_get(args[0], "modelCode"):
+                                return
+                            self._remember_cash(item, "accountValueEvent")
+                        elif item.tag.lower() == "accountready" and item.value.lower() == "false":
+                            self._cash_observations.clear()
                         self._dispatch_account_summary([item])
 
                 try:
@@ -3004,7 +3047,19 @@ class IBAsyncClient:
                 else:
                     self._account_value_listener = _handle_account_value_event
 
+    def _remember_cash(self, item: AccountSummaryItem, source: str) -> None:
+        item.observed_at = datetime.now(timezone.utc).isoformat()
+        item.source = source
+        self._cash_observations[(item.account, item.tag, item.currency)] = replace(item)
+
     def _remove_account_listeners(self, ib: IB) -> None:
+        self._cash_observations.clear()
+        if self._cash_summary_listener is not None:
+            event = getattr(ib, "accountSummaryEvent", None)
+            if event is not None:
+                with suppress(Exception):
+                    event -= self._cash_summary_listener
+            self._cash_summary_listener = None
         if self._account_value_listener is not None:
             account_value_event = getattr(ib, "accountValueEvent", None)
             if account_value_event is not None:
@@ -3575,6 +3630,7 @@ class IBAsyncClient:
                 # session unavailable until the pending replacement is ready.
                 self._upstream_lost = True
             if code in {1100, 1101, 2100, 2101}:
+                self._cash_observations.clear()
                 stream = getattr(ib, 'ati_positions', None)
                 if stream is not None:
                     stream.invalidate()
@@ -4794,12 +4850,19 @@ def _execution_to_dict(execution: Any) -> dict[str, Any]:
         "clientId",
         "time",
         "side",
+        "exchange",
+        # Optional native fields only. Venue, liquidity and time are not auction indicators.
+        "auctionType",
+        "auctionSource",
         "lastLiquidity",
     ]
     result: dict[str, Any] = {}
     for field in fields:
         value = _safe_get(execution, field)
         if value not in (None, ""):
+            if field == "time" and isinstance(value, datetime) and value.utcoffset() is None:
+                # Keep ambiguous time unzoned. Generic transport normalises naive datetimes to UTC.
+                value = value.isoformat()
             result[field] = value
     return result
 

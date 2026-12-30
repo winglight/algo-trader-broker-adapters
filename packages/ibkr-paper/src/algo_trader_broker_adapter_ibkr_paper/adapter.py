@@ -382,6 +382,15 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
             },
         )
 
+    @staticmethod
+    def equity_opening_transport():
+        from .equity_execution import OPENING_TRANSPORT
+        return dict(OPENING_TRANSPORT)
+
+    async def equity_execution_evidence(self, *, account: str, symbols: tuple[str, ...]):
+        from .equity_execution import read
+        return await read(self, account=account, symbols=symbols)
+
     def connection_state_snapshot(self) -> BrokerConnectionState:
         snapshot = self._client.connection_state_snapshot()
         return BrokerConnectionState(
