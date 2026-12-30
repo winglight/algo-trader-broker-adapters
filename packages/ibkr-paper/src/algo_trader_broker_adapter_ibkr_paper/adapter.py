@@ -347,7 +347,7 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
             environment=self._option_environment.upper(),
             asset_classes={"STK", "FUT"},
             order_types={"MKT", "LMT", "STP", "STP LMT"},
-            time_in_force={"DAY", "GTC"},
+            time_in_force={"DAY", "GTC", "OPG"},
             market_data_streams={"historical_bars", "realtime_price", "tick_by_tick"},
             account_features={"summary", "positions", "pnl", "position_updates"},
             supports_fractional=False,
@@ -384,7 +384,7 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
 
     @staticmethod
     def equity_opening_transport():
-        from .equity_execution import OPENING_TRANSPORT
+        from .opening_orders import OPENING_TRANSPORT
         return dict(OPENING_TRANSPORT)
 
     async def equity_execution_evidence(self, *, account: str, symbols: tuple[str, ...]):
@@ -459,7 +459,15 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
 
     async def _place_stock_order(self, request: StockOrderRequest, *, gate=None) -> OrderResult:
         from .orders import StockOrderRequest as IBStockOrderRequest
+        from .opening_orders import is_opening, require_gate, validate_stock
 
+        opening = is_opening(request.order_type, request.tif)
+        if opening:
+            require_gate(gate)
+            if request.position_effect not in ("OPEN", "CLOSE"):
+                raise BrokerOrderError("OPG needs an explicit position effect", code="ib_opening_order_invalid")
+            if self._configured_account and request.account != self._configured_account:
+                raise BrokerOrderError("OPG account mismatch", code="ib_opening_order_invalid")
         payload = asdict(request)
         adapter_parameters = payload.pop("adapter_parameters", {})
         for native, field in (("includeEarly", "include_early"),
@@ -489,7 +497,10 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
             except (TypeError, ValueError) as exc:
                 raise BrokerOrderError("IBKR order identifier must be numeric") from exc
         kwargs = {} if gate is None else {"submission_gate": gate}
-        result = await self._client.place_stock_order(IBStockOrderRequest(**payload), **kwargs)
+        native_request = IBStockOrderRequest(**payload)
+        if opening:
+            validate_stock(native_request)
+        result = await self._client.place_stock_order(native_request, **kwargs)
         return _map_ib_order_result(result, open_close=payload.get("open_close"))
 
     async def place_future_order(self, request: FutureOrderRequest) -> OrderResult:
@@ -503,7 +514,9 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
 
     async def _place_future_order(self, request: FutureOrderRequest, *, gate=None) -> OrderResult:
         from .orders import FutureOrderRequest as IBFutureOrderRequest
+        from .opening_orders import reject_nonstock_opening
 
+        reject_nonstock_opening(request.order_type, request.tif)
         payload = asdict(request)
         adapter_parameters = payload.pop("adapter_parameters", {})
         outside_rth = adapter_parameters.pop("outsideRth", None)

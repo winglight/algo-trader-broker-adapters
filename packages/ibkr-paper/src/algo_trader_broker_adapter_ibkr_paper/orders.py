@@ -27,6 +27,8 @@ from .contract_builder import (
     normalize_contract_local_symbol,
 )
 from .early_orders import set_early_fields
+from .exceptions import IBOrderError
+from .opening_orders import reject_nonstock_opening, validate_stock
 
 _INDEX_FUTURE_SYMBOLS: frozenset[str] = frozenset(INDEX_FUTURE_SYMBOLS)
 _INDEX_FUTURE_PRICE_TICKS: dict[str, Decimal] = {
@@ -76,6 +78,7 @@ class StockOrderRequest:
     def build(self) -> Tuple[Stock, Order]:
         """Create the :class:`Stock` contract and :class:`Order`."""
 
+        validate_stock(self)
         exchange = (self.exchange or "SMART").strip() or "SMART"
         currency = (self.currency or "USD").strip() or "USD"
         params = ContractParams(
@@ -89,6 +92,10 @@ class StockOrderRequest:
         )
         result = _CONTRACT_FACTORY.build(params)
         contract = result.contract
+        if self.tif == "OPG" and (
+            contract.secType, contract.symbol, contract.currency, contract.exchange
+        ) != ("STK", self.symbol, "USD", "SMART"):
+            raise IBOrderError("OPG contract identity changed", code="ib_opening_order_invalid")
         if self.contract_id is not None:
             contract.conId = self.contract_id
         order = _build_order(
@@ -141,6 +148,7 @@ class FutureOrderRequest:
     def build(self) -> Tuple[Future, Order]:
         """Create the :class:`Future` contract and :class:`Order`."""
 
+        reject_nonstock_opening(self.order_type, self.tif)
         symbol = self.symbol
         exchange = (self.exchange or "CME").strip() or "CME"
         currency = (self.currency or "USD").strip() or "USD"
@@ -223,6 +231,7 @@ class OptionOrderRequest:
     def build(self) -> Tuple[Option, Order]:
         """Create the :class:`Option` contract and :class:`Order`."""
 
+        reject_nonstock_opening(self.order_type, self.tif)
         exchange = (self.exchange or "SMART").strip() or "SMART"
         currency = (self.currency or "USD").strip() or "USD"
         params = ContractParams(

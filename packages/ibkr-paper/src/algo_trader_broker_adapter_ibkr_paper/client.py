@@ -2657,6 +2657,13 @@ class IBAsyncClient:
             raise IBMarketDataError("Failed to qualify contract") from exc
 
     async def _submit_order(self, contract: Any, order: Any, *, submission_gate=None) -> OrderResult:
+        from .opening_orders import check_submission, is_opening, require_gate
+
+        opening = is_opening(order.orderType, getattr(order, "tif", None))
+        if opening:
+            require_gate(submission_gate)
+            if contract.secType != "STK" or order.orderId:
+                raise IBOrderError("Only new stock orders can use OPG", code="ib_opening_order_invalid")
         # Connection establishment may retry reads. Once native submission is
         # attempted, a reconnect must never repeat the order side effect.
         ib = await self.ensure_connected()
@@ -2670,6 +2677,10 @@ class IBAsyncClient:
             order = await self._copy_working_stop(ib, contract, order, guarded=submission_gate is not None)
         if order.orderId and order.orderType == "LMT" and order.openClose == "O":
             contract, order = await self._copy_working_entry_limit(ib, contract, order)
+        # An amendment must not inherit a working OPG's TIF or turn an
+        # opening order into a regular one using an existing order ID.
+        if opening != is_opening(order.orderType, getattr(order, "tif", None)):
+            raise IBOrderError("Cannot amend an opening order", code="ib_opening_order_invalid")
         early_fields = explicit_early_fields(order)
         if early_fields:
             require_early_protocol(ib.client, early_fields)
@@ -2700,6 +2711,13 @@ class IBAsyncClient:
                 except BaseException:
                     submission_gate.cancel()
                     raise
+        try:
+            check_submission(ib, contract, order, opening)
+        except BaseException:
+            if submission_gate is not None:
+                submission_gate.cancel()
+            raise
+        if submission_gate is not None:
             submission_gate.consume()
         try:
             return await self._place_order_async(ib, contract, order)

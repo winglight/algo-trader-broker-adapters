@@ -7,10 +7,13 @@ from ib_async import IB, Stock
 from algo_trader_broker_adapter_ibkr_paper.adapter import IBKRPaperAdapter
 
 
-def test_real_manifest_does_not_advertise_opening_tif():
+def test_manifest_declares_explicit_opening_without_changing_the_default():
     adapter = IBKRPaperAdapter({}, client=object())
     assert adapter.equity_opening_transport() == {"MOO": ("MKT", "OPG"), "LOO": ("LMT", "OPG")}
-    assert "OPG" not in adapter.manifest().capabilities.time_in_force
+    capabilities = adapter.manifest().capabilities
+    assert capabilities.time_in_force == {"DAY", "GTC", "OPG"}
+    assert capabilities.default_time_in_force == "DAY"
+    assert not {"MOO", "LOO"} & capabilities.order_types
 
 
 @pytest.mark.asyncio

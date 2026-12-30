@@ -10,9 +10,6 @@ from ib_async import Stock
 
 from .research_history import contracts
 
-# Both IB opening orders require the dedicated opening time in force.
-OPENING_TRANSPORT = {"MOO": ("MKT", "OPG"), "LOO": ("LMT", "OPG")}
-
 
 async def _contract(ib, symbol, timeout):
     # Only contract identity and order-type metadata; no account or market prices.

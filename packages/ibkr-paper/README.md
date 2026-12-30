@@ -249,3 +249,27 @@ facts refresh only on a received bar when their date or validity changes.
 Verified with offline `ib_async` wrapper callbacks, not a Gateway account or
 market entitlement. This read-only extension does not certify or activate option
 trading. Reference: https://interactivebrokers.github.io/tws-api/historical_bars.html
+
+## US stock opening orders
+
+Use a guarded stock request with the explicit IB time in force `OPG`.
+The default remains `DAY`. The adapter maps the two native combinations
+described in the [IBKR order documentation](https://interactivebrokers.github.io/tws-api/basic_orders.html).
+
+| Instruction | order_type | tif | limit_price |
+| --- | --- | --- | --- |
+| MOO | MKT | OPG | absent |
+| LOO | LMT | OPG | finite positive price |
+
+This route handles new SMART/USD whole-share stock orders with an exact
+account, client reference and explicit OPEN or CLOSE position effect. It rejects separate MOO/LOO order-type
+aliases, stops, edits of opening orders and extended sessions. Existing
+stock reduction checks remain in force. A busy transport or a changed
+account blocks submission. An uncertain send requires the original broker
+callback and never falls back to DAY.
+
+The transport declaration does not grant account privileges. Broker Runner
+must verify fresh account-specific opening permission and preserve the
+single-use submission gate through the final send. The IB contract flags
+and cash balance tags provide no explicit auction or sale-proceeds
+permission. An OPG instruction alone does not establish an auction fill.
