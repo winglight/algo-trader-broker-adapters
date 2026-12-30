@@ -410,7 +410,11 @@ class IBOptionReads:
                 existing, known, _ = previous
                 if ((existing.account_scope, existing.environment) == (bound.scope.account, bound.scope.environment)
                         and known == contract and timestamp(existing.qualified_at) >= timestamp(qualified_at)):
-                    return existing
+                    # A newer individual qualification must not advance an
+                    # older cached expiry observation or replace its identity.
+                    check(existing.metadata_version == version,
+                          "IB cached expiry metadata differs from current qualification")
+                    return replace(existing, qualified_at=qualified_at)
         binding = BrokerOptionBinding(self.adapter_id, VERSION, bound.scope.environment, bound.scope.account,
             contract.canonical_id, str(c.conId), c.localSymbol, "SMART", qualified_at or now_wire(), version)
         self._option_catalog[str(c.conId)] = (binding, contract, detail)

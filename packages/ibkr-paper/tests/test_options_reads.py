@@ -122,6 +122,14 @@ async def test_unbounded_exact_expiry_pages_actual_listings_without_qualifying_g
     assert [(c.key.strike, c.key.right) for c in (*first.contracts, *last.contracts)] == [
         ('140', 'C'), ('145', 'C'), ('150', 'P')]
     assert [binding.broker_contract_id for binding in (*first.bindings, *last.bindings)] == ['1', '2', '3']
+    # A position lookup can requalify a single leg after the listing.
+    binding, known, native = adapter._option_catalog["1"]
+    later = replace(binding, qualified_at=(options_reads.timestamp(first.observed_at)
+                    + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"))
+    adapter._option_catalog["1"] = (later, known, native)
+    warm = await adapter.list_option_contracts(query)
+    assert warm.observed_at == first.observed_at and warm.bindings == first.bindings
+    assert adapter._option_catalog["1"][0] == later
     # Exercise broker errors on a cold listing, after proving warm reuse.
     assert (await adapter.list_option_contracts(query)).contracts == first.contracts
     assert len(calls) == 1
