@@ -191,6 +191,57 @@ class PositionItem:
 
 LOGGER = logging.getLogger(__name__)
 
+
+@dataclass(slots=True)
+class _BarCloseTrace:
+    """Local diagnostic envelope. Only its unchanged bar leaves the adapter."""
+
+    bar: HistoricalBar
+    callback_at: datetime
+    callback_ns: int
+    previous_callback_at: datetime | None
+    packet_at: datetime | None
+    has_new_bar: bool | None
+    offered_ns: int = 0
+
+    def enqueue(self, queue: asyncio.Queue) -> None:
+        self.offered_ns = time.monotonic_ns()
+        _queue_offer(queue, self)
+
+    def report(self, symbol: str, interval: timedelta, dequeued_at: datetime, dequeued_ns: int) -> None:
+        end = _normalise_utc_datetime(self.bar.time) + interval
+        lag = (self.callback_at - end).total_seconds() * 1000
+        dispatch_ms = (self.offered_ns - self.callback_ns) / 1_000_000
+        queue_ms = (dequeued_ns - self.offered_ns) / 1_000_000
+        # ib_async marks the start of a batch in tcpDataArrived. This is a
+        # local user-space observation, never the exchange or socket send time.
+        packet = self.packet_at
+        previous = self.previous_callback_at
+        LOGGER.log(
+            logging.WARNING if max(lag, 0) + dispatch_ms + queue_ms >= 500 else logging.DEBUG,
+            "ib_bar_close symbol=%s interval_s=%d end=%s has_new_bar=%s packet_at=%s "
+            "callback_at=%s previous_callback_at=%s dequeued_at=%s close_to_packet_ms=%s "
+            "packet_to_callback_ms=%s close_to_callback_ms=%.3f dispatch_ms=%.3f queue_ms=%.3f",
+            symbol, interval.total_seconds(), end.isoformat(), self.has_new_bar,
+            packet.isoformat(timespec="microseconds") if packet else "-",
+            self.callback_at.isoformat(timespec="microseconds"),
+            previous.isoformat(timespec="microseconds") if previous else "-",
+            dequeued_at.isoformat(timespec="microseconds"),
+            round((packet - end).total_seconds() * 1000, 3) if packet else "-",
+            round((self.callback_at - packet).total_seconds() * 1000, 3) if packet else "-",
+            lag, dispatch_ms, queue_ms,
+        )
+
+
+def _bar_packet_time(ib: IB | None, callback_at: datetime) -> datetime | None:
+    # Snapshot synchronously, before any other packet can replace lastTime.
+    with suppress(Exception):
+        stamp = getattr(getattr(ib, "wrapper", None), "lastTime", None)
+        if isinstance(stamp, datetime) and stamp.utcoffset() is not None and stamp <= callback_at:
+            return stamp.astimezone(timezone.utc)
+    return None
+
+
 CLIENT_ID_CONFLICT_CODES = {326}
 _AUTO_CLIENT_ID_RETRY_LIMIT = 12
 _AUTO_CLIENT_ID_RANDOM_RETRY_LIMIT = 8
@@ -2035,7 +2086,7 @@ class IBAsyncClient:
 
         contract = _require_contract(contract)
 
-        queue: asyncio.Queue[HistoricalBar | BaseException] = asyncio.Queue(
+        queue: asyncio.Queue[HistoricalBar | _BarCloseTrace | BaseException] = asyncio.Queue(
             self._settings.market_data_queue_size
         )
         await self.ensure_connected()
@@ -2150,15 +2201,36 @@ class IBAsyncClient:
                 last_emitted_bar_time = _normalise_utc_datetime(last_emitted_bar.time)
             last_stream_bar = _build_historical_bar(initial_bars[-1])
 
+        last_callback_at: datetime | None = None
+        trace_closes = keep_up_to_date and interval is not None and interval < timedelta(days=1)
+        trace_symbol = "-"
+        with suppress(Exception):
+            symbol = _safe_get(contract, "symbol")
+            if isinstance(symbol, str) and symbol:
+                trace_symbol = "_".join(symbol.split())[:48]
+
         def handle(updated_bars: Any, has_new_bar: bool | None = None) -> None:
-            nonlocal last_stream_bar, last_emitted_bar_time, last_emitted_bar
+            nonlocal last_stream_bar, last_emitted_bar_time, last_emitted_bar, last_callback_at
             if not updated_bars:
                 return
+            callback_at = datetime.now(timezone.utc)
+            callback_ns = time.monotonic_ns()
+            previous_callback_at, last_callback_at = last_callback_at, callback_at
+
+            def emit_closed(bar: HistoricalBar) -> None:
+                if trace_closes:
+                    trace = _BarCloseTrace(
+                        bar, callback_at, callback_ns, previous_callback_at,
+                        _bar_packet_time(native_ib, callback_at), has_new_bar,
+                    )
+                    loop.call_soon_threadsafe(trace.enqueue, queue)
+                else:
+                    loop.call_soon_threadsafe(_queue_offer, queue, bar)
+
             if keep_up_to_date and include_open:
                 if has_new_bar and len(updated_bars) >= 2:
                     previous = _build_historical_bar(updated_bars[-2])
-                    loop.call_soon_threadsafe(_queue_offer, queue,
-                                              replace(previous, is_closed=True) if tagged_intraday else previous)
+                    emit_closed(replace(previous, is_closed=True) if tagged_intraday else previous)
                 current = _build_historical_bar(updated_bars[-1])
                 loop.call_soon_threadsafe(_queue_offer, queue,
                                           replace(current, is_closed=False) if tagged_intraday else current)
@@ -2191,7 +2263,7 @@ class IBAsyncClient:
                     ):
                         last_emitted_bar_time = previous_time
                         last_emitted_bar = previous
-                        loop.call_soon_threadsafe(_queue_offer, queue, previous)
+                        emit_closed(previous)
                     return
                 last_stream_bar = payload
                 # IB may revise the final trades after the first closed update.
@@ -2203,6 +2275,8 @@ class IBAsyncClient:
                     return
                 last_emitted_bar_time = payload_time
                 last_emitted_bar = payload
+                emit_closed(payload)
+                return
             loop.call_soon_threadsafe(
                 _queue_offer,
                 queue,
@@ -2279,6 +2353,13 @@ class IBAsyncClient:
                     item = await queue.get()
                     if isinstance(item, BaseException):
                         raise item
+                    if isinstance(item, _BarCloseTrace):
+                        # Capture dequeue here but format off the delivery path.
+                        dequeued_ns = time.monotonic_ns()
+                        dequeued_at = datetime.now(timezone.utc)
+                        if interval is not None:
+                            loop.call_soon(item.report, trace_symbol, interval, dequeued_at, dequeued_ns)
+                        item = item.bar
                     yield item
             finally:
                 release_request()

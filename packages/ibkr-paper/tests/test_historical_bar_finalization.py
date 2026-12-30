@@ -206,3 +206,68 @@ async def test_owner_cancelled_before_activation_releases_original_native_reques
     bars.ib.cancelHistoricalData.assert_called_once_with(bars)
     successor.cancelHistoricalData.assert_not_called()
     assert not bars.updateEvent.handlers and not bars.ib.errorEvent.handlers and not bars.ib.disconnectedEvent.handlers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('include_open,rollover', [(False, False), (False, True), (True, True)])
+async def test_intraday_clock_tracks_live_close_not_history_or_open_bar(
+    ib_stream_client, monkeypatch, caplog, include_open, rollover,
+):
+    client, bars = ib_stream_client
+    now = datetime.now(timezone.utc)
+    end = now - timedelta(seconds=6)
+    row = SimpleNamespace(date=end - timedelta(minutes=5), open=1, high=2, low=1, close=1,
+                          volume=5, wap=None, barCount=3)
+    bars.append(row)
+    bars.ib.wrapper = SimpleNamespace(lastTime=now)
+    with monkeypatch.context() as m:
+        m.setattr(module, '_historical_bar_is_closed', lambda *a, **kw: False)
+        stream = await client.stream_historical_bars(
+            SimpleNamespace(symbol='SPY'), bar_size='5 mins', include_open=include_open,
+        )
+        if include_open:
+            assert (await asyncio.wait_for(anext(stream), 1)).is_closed is False
+        bars.updateEvent.emit(bars, False)
+        if include_open:
+            assert (await asyncio.wait_for(anext(stream), 1)).is_closed is False
+    try:
+        assert not any('ib_bar_close' in r.message for r in caplog.records)
+        if rollover:
+            bars.append(SimpleNamespace(**{**vars(row), 'date': end}))
+        bars.updateEvent.emit(bars, rollover)
+        # Simulate an unrelated inbound packet before queue consumption.
+        bars.ib.wrapper.lastTime = now + timedelta(seconds=10)
+        final = await asyncio.wait_for(anext(stream), 1)
+        assert final.time == row.date
+        assert final.is_closed is (True if include_open else None)
+        await asyncio.sleep(0)
+        record, = [r for r in caplog.records if 'ib_bar_close' in r.message]
+        assert record.levelname == 'WARNING'
+        fields = dict(item.split('=', 1) for item in record.message.split()[1:])
+        assert fields['symbol'] == 'SPY' and fields['interval_s'] == '300'
+        assert fields['end'] == end.isoformat() and fields['has_new_bar'] == str(rollover)
+        assert fields['packet_at'] == now.isoformat(timespec='microseconds')
+        assert float(fields['close_to_packet_ms']) == 6000
+        assert fields['previous_callback_at'] <= fields['callback_at'] <= fields['dequeued_at']
+        assert float(fields['close_to_callback_ms']) >= 6000
+        for name in ('packet_to_callback_ms', 'dispatch_ms', 'queue_ms'):
+            assert float(fields[name]) >= 0
+    finally:
+        await stream.aclose()
+
+
+def test_bar_trace_without_valid_batch_clock_is_debug_and_never_assumes_packet_time(caplog):
+    now = datetime.now(timezone.utc)
+    for stamp in (None, now.replace(tzinfo=None), now + timedelta(seconds=1)):
+        ib = SimpleNamespace(wrapper=SimpleNamespace(lastTime=stamp))
+        assert module._bar_packet_time(ib, now) is None
+    trace = module._BarCloseTrace(
+        SimpleNamespace(time=now - timedelta(minutes=1)), now, 1000, None, None, True, 2000,
+    )
+    with caplog.at_level('DEBUG', logger=module.LOGGER.name):
+        trace.report('QQQ', timedelta(minutes=1), now, 3000)
+    record, = [r for r in caplog.records if 'ib_bar_close' in r.message]
+    assert record.levelname == 'DEBUG'
+    assert 'packet_at=- ' in record.message and 'previous_callback_at=- ' in record.message
+    assert 'close_to_packet_ms=- packet_to_callback_ms=- ' in record.message
+    assert 'dispatch_ms=0.001 queue_ms=0.001' in record.message
