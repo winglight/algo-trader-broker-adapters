@@ -736,7 +736,7 @@ async def test_sparse_trade_timeout_requires_independent_complete_reverse_eviden
 @pytest.mark.parametrize("case", ["success", "empty", "refusal", "changed"])
 async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(monkeypatch, session_reader, case):
     from algo_trader_broker_adapter_ibkr_paper import options_history
-    adapter, ib, cancelled, _ = session_reader
+    adapter, ib, cancelled, paced = session_reader
     monkeypatch.setattr(options_history, 'TICK_FIRST_TIMEOUT', .02)
     monkeypatch.setattr(ib.client, 'isConnected', lambda: True)
     monkeypatch.setattr(ib.client, 'cancelHistoricalTicks', cancelled.append, raising=False)
@@ -764,8 +764,9 @@ async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(mon
     else:
         with pytest.raises(dict(empty=TimeoutError, refusal=BrokerContractError, changed=BrokerConnectionError)[case]):
             await adapter.option_history(query)
-    assert sent == [('20251201-14:30:00', n) for n in ([1000,100] if case in ('success','empty') else [1000])]
+    assert sent == [('20251201-14:30:00', n) for n in ([1000,32] if case in ('success','empty') else [1000])]
     assert cancelled == [41] and not requests(ib.wrapper)
+    assert paced == (['owner'] if case in ('success', 'empty') else [])
 
 
 @pytest.mark.asyncio

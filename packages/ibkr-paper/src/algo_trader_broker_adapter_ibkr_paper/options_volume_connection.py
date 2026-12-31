@@ -1,4 +1,4 @@
-"""Read-only HMDS connection for completed-session option volume bars."""
+"""Read-only HMDS connection for option volume bars and bounded tick recovery."""
 import asyncio
 from secrets import randbelow
 

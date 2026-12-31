@@ -22,7 +22,7 @@ SESSION_VOLUME_TIMEOUT = 3.25
 SESSION_RECOVERY_TIMEOUT = 1.75
 SPARSE_TICK_TIMEOUT = 2.25
 TICK_FIRST_TIMEOUT = 3.5
-TICK_RECOVERY_TIMEOUT = 4.0
+TICK_RECOVERY_TIMEOUT = 6.0
 LOG = logging.getLogger(__name__)
 
 
@@ -74,7 +74,7 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
                 raise BrokerConnectionError("Option history connection changed while queued")
             adapter._option_history_next = loop.time() + 1
     dispatched = loop.time()
-    count = 100 if small_page else 1000
+    count = 32 if small_page else 1000
     outcome = 'interrupted'
     req_id = ib.client.getReqId()
     future = start_request(ib.wrapper, req_id, contract)
@@ -139,7 +139,8 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
         ib.errorEvent -= error
         try:
             if request.data_kind != "BAR":
-                LOG.info("IB option tick symbol=%s kind=%s count=%d backwards=%s queue_ms=%d native_ms=%d result=%s codes=%s",
+                level = logging.WARNING if errors or outcome == 'timeout' or loop.time()-dispatched > 2 else logging.INFO
+                LOG.log(level, "IB option tick symbol=%s kind=%s count=%d backwards=%s queue_ms=%d native_ms=%d result=%s codes=%s",
                          contract.symbol, request.data_kind, count, backwards, round((dispatched-queued)*1000),
                          round((loop.time()-dispatched)*1000), outcome, [code for code, _ in errors])
             if request_future(ib.wrapper, req_id) is future and not future.done():
@@ -275,8 +276,21 @@ async def read_history(adapter, request):
                             # Do not convert timeouts, refusals or stale scopes to gaps.
                             if generation != adapter._option_connection:
                                 raise BrokerConnectionError("Option history connection changed during recovery")
-                            rows = await native_page(adapter, ib, contract, request, position, chunk_end,
-                                                     small_page=True)
+                            # Use Runner's existing account-verified HMDS pool for
+                            # the second attempt, never a second live subscription.
+                            pool = adapter._option_volume_connection
+                            pool_generation = pool.generation
+
+                            async def recover(connection):
+                                if generation != adapter._option_connection or pool_generation != pool.generation:
+                                    raise BrokerConnectionError("Option history recovery scope changed")
+                                recovered = await native_page(adapter, connection, contract, request, position,
+                                                              chunk_end, small_page=True)
+                                if generation != adapter._option_connection or pool_generation != pool.generation:
+                                    raise BrokerConnectionError("Option history recovery scope changed")
+                                return recovered
+
+                            rows = await pool.run(ib, bound.native_account_ref, recover)
                             if not rows:
                                 raise exc
                 if not rows and request.data_kind == 'TRADE' and sparse_session(request, start, end):
