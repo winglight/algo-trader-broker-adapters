@@ -799,3 +799,29 @@ async def test_slow_native_response_does_not_block_next_contract(monkeypatch, se
         stalled.cancel()
         await asyncio.gather(stalled, return_exceptions=True)
     assert cancelled == [41] and not requests(ib.wrapper)
+
+
+@pytest.mark.asyncio
+async def test_tick_wait_uses_history_not_contract_timeout(monkeypatch, session_reader):
+    adapter, ib, cancelled, paced = session_reader
+    adapter._qualification_timeout = .01
+    query = replace(history(1), data_kind='TRADE')
+
+    def send(req_id, *_):
+        row = SimpleNamespace(time=timestamp(query.time_from), price=1, size=1)
+        asyncio.get_running_loop().call_later(.04, settle_request, ib.wrapper, req_id, [row])
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalTicks', send)
+    page = await adapter.option_history(query)
+    assert len(page.trades) == 1 and not paced and not cancelled
+
+
+@pytest.mark.asyncio
+async def test_tick_page_budget_includes_queued_time(monkeypatch, session_reader):
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+    adapter, ib, _, _ = session_reader
+    monkeypatch.setattr(options_history, 'TICK_PAGE_BUDGET', .03)
+    adapter._option_history_next = asyncio.get_running_loop().time() + 30
+    with pytest.raises(TimeoutError):
+        await adapter.option_history(replace(history(1), data_kind='QUOTE'))
+    assert not requests(ib.wrapper) and not adapter._option_history_lock.locked()

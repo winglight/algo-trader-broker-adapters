@@ -21,7 +21,8 @@ BAR_SIZES = {**{f"{n}Min": f"{n} min" + ("s" if n != 1 else "") for n in (1, 2, 
 SESSION_VOLUME_TIMEOUT = 3.25
 SESSION_RECOVERY_TIMEOUT = 1.75
 SPARSE_TICK_TIMEOUT = 2.25
-TICK_FIRST_TIMEOUT = 3.5
+TICK_FIRST_TIMEOUT = 13.0
+TICK_PAGE_BUDGET = 18.0
 TICK_RECOVERY_TIMEOUT = 6.0
 LOG = logging.getLogger(__name__)
 
@@ -107,7 +108,12 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
             elif request.data_kind == 'TRADE' and sparse_session(request, start, end):
                 timeout = min(SPARSE_TICK_TIMEOUT, timeout)
             elif request.data_kind != 'BAR':
-                timeout = min(TICK_RECOVERY_TIMEOUT if small_page or backwards else TICK_FIRST_TIMEOUT, timeout)
+                # Contract qualification and historical tick delivery are
+                # different operations. Bound HMDS by its own configured
+                # timeout and the remaining end-to-end Market page budget.
+                configured = getattr(getattr(adapter, '_settings', None), 'historical_timeout', TICK_PAGE_BUDGET)
+                timeout = min(TICK_RECOVERY_TIMEOUT if small_page or backwards else TICK_FIRST_TIMEOUT,
+                              float(configured))
             # Keep the native registration until cleanup can cancel the bar request.
             rows = await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError as exc:
@@ -360,4 +366,11 @@ async def read_history(adapter, request):
                 output if request.data_kind == "BAR" else (), output if request.data_kind == "QUOTE" else (),
                 output if request.data_kind == "TRADE" else (), cursor, cursor is None,
                 "PARTIAL" if output else "UNAVAILABLE", "IBKR_NATIVE_HISTORICAL", now_wire())
+    if request.data_kind != 'BAR' and not sparse_session(request, start, end):
+        # Includes admission, dispatch spacing, both native waits and cleanup.
+        # Leave room for Market to transport the page before its client expires.
+        async def bounded_page(ib, bound):
+            async with asyncio.timeout(TICK_PAGE_BUDGET):
+                return await read(ib, bound)
+        return await adapter._option_read(request, bounded_page)
     return await adapter._option_read(request, read)
