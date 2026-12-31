@@ -93,7 +93,7 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
                 BAR_SIZES[request.timeframe], "TRADES", rth, 2, False, [])
         elif backwards:
             ib.client.reqHistoricalTicks(req_id, contract, "", end.strftime("%Y%m%d-%H:%M:%S"),
-                                         1000, "TRADES", True, False, [])
+                                         count, "BID_ASK" if request.data_kind == "QUOTE" else "TRADES", True, False, [])
         else:
             ib.client.reqHistoricalTicks(req_id, contract, start.strftime("%Y%m%d-%H:%M:%S"), "", count,
                 "BID_ASK" if request.data_kind == "QUOTE" else "TRADES", False, False, [])
@@ -107,7 +107,7 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
             elif request.data_kind == 'TRADE' and sparse_session(request, start, end):
                 timeout = min(SPARSE_TICK_TIMEOUT, timeout)
             elif request.data_kind != 'BAR':
-                timeout = min(TICK_RECOVERY_TIMEOUT if small_page else TICK_FIRST_TIMEOUT, timeout)
+                timeout = min(TICK_RECOVERY_TIMEOUT if small_page or backwards else TICK_FIRST_TIMEOUT, timeout)
             # Keep the native registration until cleanup can cancel the bar request.
             rows = await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError as exc:
@@ -150,6 +150,27 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
                     ib.client.cancelHistoricalTicks(req_id)
         finally:
             finish_request(ib.wrapper, req_id)
+
+
+async def recover_prefix(adapter, ib, contract, request, position, end):
+    # An end-anchored regular-session request avoids an unanswered forward
+    # search through later sessions. Use it only inside the regular window,
+    # and only accept evidence spanning the exact start of our cursor.
+    local = position.astimezone(ZoneInfo("America/New_York"))
+    if local.weekday() >= 5 or not time(9, 30) <= local.time() < time(16):
+        return await native_page(adapter, ib, contract, request, position, end, small_page=True)
+    until = min(end, position.replace(microsecond=0) + timedelta(seconds=5),
+                local.replace(hour=16, minute=0, second=0, microsecond=0).astimezone(timezone.utc))
+    rows = await native_page(adapter, ib, contract, request, position, until, backwards=True)
+    if not rows:
+        return []
+    check(all(isinstance(row.time, datetime) and row.time.tzinfo is not None for row in rows)
+          and all(a.time <= b.time for a,b in zip(rows, rows[1:])), "Unordered IB reverse ticks")
+    # IB fills the last second in full. A capped reverse page starting later
+    # than our cursor is a suffix only. Never treat that as forward progress.
+    if (len(rows) >= 1000 and rows[0].time > position) or until <= position:
+        return []
+    return [row for row in rows if position <= row.time < until]
 
 
 async def session_page(adapter, ib, account, contract, request, start, end):
@@ -271,9 +292,8 @@ async def read_history(adapter, request):
                         if request.data_kind == 'TRADE' and sparse_session(request, start, end):
                             stalled, rows = exc, []
                         else:
-                            # Retry the same forward position with a shorter page. The
-                            # cursor still advances only past the last complete second.
-                            # Do not convert timeouts, refusals or stale scopes to gaps.
+                            # Recover only a proven prefix of the original page.
+                            # Never jump over the unresolved start of a dense interval.
                             if generation != adapter._option_connection:
                                 raise BrokerConnectionError("Option history connection changed during recovery")
                             # Use Runner's existing account-verified HMDS pool for
@@ -284,8 +304,8 @@ async def read_history(adapter, request):
                             async def recover(connection):
                                 if generation != adapter._option_connection or pool_generation != pool.generation:
                                     raise BrokerConnectionError("Option history recovery scope changed")
-                                recovered = await native_page(adapter, connection, contract, request, position,
-                                                              chunk_end, small_page=True)
+                                recovered = await recover_prefix(adapter, connection, contract, request,
+                                                                 position, chunk_end)
                                 if generation != adapter._option_connection or pool_generation != pool.generation:
                                     raise BrokerConnectionError("Option history recovery scope changed")
                                 return recovered

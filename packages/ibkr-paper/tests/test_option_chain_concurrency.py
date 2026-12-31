@@ -733,7 +733,7 @@ async def test_sparse_trade_timeout_requires_independent_complete_reverse_eviden
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["success", "empty", "refusal", "changed"])
+@pytest.mark.parametrize("case", ["success", "empty", "refusal", "changed", "suffix"])
 async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(monkeypatch, session_reader, case):
     from algo_trader_broker_adapter_ibkr_paper import options_history
     adapter, ib, cancelled, paced = session_reader
@@ -746,7 +746,7 @@ async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(mon
     def ticks(req_id, contract, begin, end, n, kind, *_):
         adapter._option_history_next = 0
         sent.append((begin, n))
-        assert kind == 'BID_ASK' and not end
+        assert kind == 'BID_ASK' and (not end if req_id == 41 else end == '20251201-14:30:05')
         if req_id == 41:
             if case == 'refusal':
                 ib.errorEvent.emit(req_id, 162, 'Permission denied')
@@ -755,18 +755,24 @@ async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(mon
             return
         assert cancelled == [41] and 41 not in requests(ib.wrapper)
         row = SimpleNamespace(time=timestamp(query.time_from), priceBid=1, priceAsk=2, sizeBid=3, sizeAsk=4)
-        settle_request(ib.wrapper, req_id, [] if case == 'empty' else [row, row])
+        if case == 'suffix':
+            from datetime import timedelta
+            row.time += timedelta(seconds=1)
+            settle_request(ib.wrapper, req_id, [row]*1000)
+        else:
+            settle_request(ib.wrapper, req_id, [] if case == 'empty' else [row, row])
 
     monkeypatch.setattr(ib.client, 'reqHistoricalTicks', ticks)
     if case == 'success':
         page = await adapter.option_history(query)
         assert len(page.quotes) == 2 and page.next_cursor and not page.complete
     else:
-        with pytest.raises(dict(empty=TimeoutError, refusal=BrokerContractError, changed=BrokerConnectionError)[case]):
+        with pytest.raises(dict(empty=TimeoutError, suffix=TimeoutError, refusal=BrokerContractError, changed=BrokerConnectionError)[case]):
             await adapter.option_history(query)
-    assert sent == [('20251201-14:30:00', n) for n in ([1000,32] if case in ('success','empty') else [1000])]
+    retried = case in ('success', 'empty', 'suffix')
+    assert sent == [('20251201-14:30:00', 1000)] + ([('', 1000)] if retried else [])
     assert cancelled == [41] and not requests(ib.wrapper)
-    assert paced == (['owner'] if case in ('success', 'empty') else [])
+    assert paced == (['owner'] if retried else [])
 
 
 @pytest.mark.asyncio
