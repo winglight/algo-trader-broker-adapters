@@ -470,6 +470,12 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
                 raise BrokerOrderError("OPG account mismatch", code="ib_opening_order_invalid")
         payload = asdict(request)
         adapter_parameters = payload.pop("adapter_parameters", {})
+        bound_entry = adapter_parameters.pop("managedStockEntry", None)
+        if bound_entry is not None and not (
+            gate is not None and isinstance(bound_entry, dict) and request.contract_id
+            and request.order_type == "STP" and request.tif == "GTC" and request.position_effect == "CLOSE"
+        ):
+            raise BrokerOrderError("Linked stock protection requires a guarded closing stop")
         for native, field in (("includeEarly", "include_early"),
                               ("conditionsIncludeEarly", "conditions_include_early")):
             if native in adapter_parameters:
@@ -497,6 +503,8 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
             except (TypeError, ValueError) as exc:
                 raise BrokerOrderError("IBKR order identifier must be numeric") from exc
         kwargs = {} if gate is None else {"submission_gate": gate}
+        if bound_entry is not None:
+            kwargs["bound_entry"] = bound_entry
         native_request = IBStockOrderRequest(**payload)
         if opening:
             validate_stock(native_request)

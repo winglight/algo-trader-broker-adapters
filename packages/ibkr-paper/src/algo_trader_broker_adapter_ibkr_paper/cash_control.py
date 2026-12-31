@@ -26,7 +26,7 @@ async def validate_close(ib, contract, order):
     return exact
 
 
-def check_close_inventory(ib, exact, order):
+def check_close_inventory(ib, exact, order, *, bound_entry=None):
     """Use the current connection's original position updates for a reduction."""
     inventory = held_positions(ib, order.account)
     check(inventory['complete'], 'Cash close requires a complete native portfolio observation')
@@ -38,6 +38,31 @@ def check_close_inventory(ib, exact, order):
           and quantity.is_finite() and native.is_finite() and order.action in {'BUY', 'SELL'}
           and ((order.action == 'SELL' and native > 0) or (order.action == 'BUY' and native < 0))
           and 0 < quantity <= abs(native), "Cash close exceeds the native position in its reducing direction")
+    if bound_entry is not None:
+        # The Runner has matched the Orders linkage. Recheck the local callback
+        # cache synchronously after the last await, including competing stops.
+        check(quantity == abs(native) == Decimal(str(bound_entry["filled"])),
+              "Position changed while preparing linked protection")
+        seen_entry = False
+        for trade in ib.openTrades():
+            working, contract, status = trade.order, trade.contract, trade.orderStatus
+            if (contract.symbol != exact.symbol or contract.secType != "STK"
+                    or working.account not in (order.account, "", None)):
+                continue
+            if order.orderId and working.orderId == order.orderId:
+                continue  # _copy_working_stop verifies the exact amendment.
+            check(not seen_entry and contract.conId == exact.conId and contract.currency == exact.currency
+                  and working.account == order.account and working.openClose == "O"
+                  and working.orderType == "LMT" and working.tif == "DAY" and working.outsideRth
+                  and not working.parentId and not working.ocaGroup
+                  and working.action == ("BUY" if order.action == "SELL" else "SELL")
+                  and working.orderRef == bound_entry["reference"]
+                  and str(working.orderId) == bound_entry["orderId"] and str(working.permId) == bound_entry["permanent"]
+                  and status.status in {"Submitted", "PreSubmitted", "PendingCancel"}
+                  and status.filled == quantity and status.remaining > 0
+                  and status.filled + status.remaining == working.totalQuantity == bound_entry["total"],
+                  "Unexpected working order while preparing linked protection")
+            seen_entry = True
 
 
 async def cancel_from_callback(adapter, request, gate, evidence):

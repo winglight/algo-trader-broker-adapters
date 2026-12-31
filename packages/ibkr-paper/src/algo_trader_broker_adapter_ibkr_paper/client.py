@@ -1691,14 +1691,14 @@ class IBAsyncClient:
 
         return await self._read_connected_session(fetch)
 
-    async def place_stock_order(self, request: StockOrderRequest, *, submission_gate=None) -> OrderResult:
+    async def place_stock_order(self, request: StockOrderRequest, *, submission_gate=None, bound_entry=None) -> OrderResult:
         """Submit an order for a stock contract."""
 
         try:
             contract, order = request.build()
         except ValueError as exc:
             raise IBOrderError(str(exc)) from exc
-        return await self._submit_order(contract, order, submission_gate=submission_gate)
+        return await self._submit_order(contract, order, submission_gate=submission_gate, bound_entry=bound_entry)
 
     async def place_future_order(self, request: FutureOrderRequest, *, submission_gate=None) -> OrderResult:
         """Submit an order for a futures contract."""
@@ -2737,7 +2737,7 @@ class IBAsyncClient:
         except Exception as exc:  # pragma: no cover - network failure
             raise IBMarketDataError("Failed to qualify contract") from exc
 
-    async def _submit_order(self, contract: Any, order: Any, *, submission_gate=None) -> OrderResult:
+    async def _submit_order(self, contract: Any, order: Any, *, submission_gate=None, bound_entry=None) -> OrderResult:
         from .opening_orders import check_submission, is_opening, require_gate
 
         opening = is_opening(order.orderType, getattr(order, "tif", None))
@@ -2751,11 +2751,16 @@ class IBAsyncClient:
         # A replayed IB stock order can carry the default O. Copy its native
         # fields for modification, but keep the caller's reduction obligation.
         requested_close = contract.secType == "STK" and order.openClose == "C"
+        if bound_entry is not None and not (submission_gate is not None and requested_close
+                and order.orderType == "STP" and order.tif == "GTC"):
+            raise IBOrderError("Linked stock protection requires a guarded closing stop")
+        resize_from = (bound_entry or {}).get("resizeFrom")
         stock_stop = None
         if order.orderId and order.orderType in {"STP", "STP LMT"}:
             if requested_close:
                 stock_stop = order
-            order = await self._copy_working_stop(ib, contract, order, guarded=submission_gate is not None)
+            order = await self._copy_working_stop(ib, contract, order, guarded=submission_gate is not None,
+                                                  resize_from=resize_from)
         if order.orderId and order.orderType == "LMT" and order.openClose == "O":
             contract, order = await self._copy_working_entry_limit(ib, contract, order)
         # An amendment must not inherit a working OPG's TIF or turn an
@@ -2780,11 +2785,12 @@ class IBAsyncClient:
                 raise IBConnectionError("IB disconnected before guarded submission")
             if reducing_stock:
                 try:
-                    check_close_inventory(ib, exact, order)
+                    check_close_inventory(ib, exact, order, bound_entry=bound_entry)
                     if stock_stop is not None:
                         # No network read here. Recheck the current callback cache
                         # after the asynchronous guard and before consuming it.
-                        current = await self._copy_working_stop(ib, contract, stock_stop, guarded=True)
+                        current = await self._copy_working_stop(ib, contract, stock_stop, guarded=True,
+                                                                resize_from=resize_from)
                         if (not order.permId or current.permId != order.permId
                                 or current.clientId != order.clientId or order.clientId != ib.client.clientId
                                 or current.openClose != order.openClose):
@@ -2826,7 +2832,7 @@ class IBAsyncClient:
             return native, modified
         raise IBOrderError("Working entry limit is absent from the current IB session cache")
 
-    async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any, *, guarded=False) -> Any:
+    async def _copy_working_stop(self, ib: IB, contract: Any, requested: Any, *, guarded=False, resize_from=None) -> Any:
         # The broker's current order carries its original TIF, OCA/parent,
         # trigger method, session and native client identity. Only price and size change.
         matches = [trade for trade in ib.openTrades() if trade.order.orderId == requested.orderId]
@@ -2843,17 +2849,27 @@ class IBAsyncClient:
             present, reported = getattr(trade, "_ati_stop_open_close", (None, None))
             if closing_stock and present is True and reported != "C":
                 raise IBOrderError("Working stock stop explicitly conflicts with closing intent")
+            if resize_from is not None and not (
+                guarded and closing_stock and existing.orderType == "STP" and existing.tif == "GTC"
+                and existing.orderRef.startswith("stp-") and not existing.parentId and not existing.ocaGroup
+                and trade.orderStatus.filled == 0 and trade.orderStatus.remaining == existing.totalQuantity
+                and existing.totalQuantity == resize_from and 0 < resize_from < requested.totalQuantity
+                and math.isfinite(existing.auxPrice) and math.isfinite(requested.auxPrice)
+                and ((existing.action == "BUY" and 0 < requested.auxPrice <= existing.auxPrice)
+                     or (existing.action == "SELL" and 0 < existing.auxPrice <= requested.auxPrice))
+            ):
+                raise IBOrderError("Working stock stop no longer matches the protected quantity")
             if closing_stock and existing.openClose != "C":
-                # openClose=O can be the stock callback default. Even a guarded
-                # replay must remain a price-only tightening at the last read.
+                # A default O can only tighten, or expand in place for the
+                # independently verified increase in the same opening lot.
                 if not guarded or present is not False:
                     raise IBOrderError("Default stock openClose requires guarded proof of field absence")
-                if not (existing.openClose == "O" and existing.orderType == "STP"
+                if existing.openClose != "O" or (resize_from is None and not (existing.orderType == "STP"
                         and existing.totalQuantity == requested.totalQuantity
                         and trade.orderStatus.filled == 0 and trade.orderStatus.remaining == requested.totalQuantity
                         and math.isfinite(existing.auxPrice) and math.isfinite(requested.auxPrice)
                         and ((existing.action == "BUY" and 0 < requested.auxPrice < existing.auxPrice)
-                             or (existing.action == "SELL" and 0 < existing.auxPrice < requested.auxPrice))):
+                             or (existing.action == "SELL" and 0 < existing.auxPrice < requested.auxPrice)))):
                     raise IBOrderError("Working stock stop no longer permits tightening")
             modified = copy.copy(existing)
             if closing_stock:
@@ -4862,6 +4878,7 @@ def _order_to_dict(order: Any) -> dict[str, Any]:
     fields = [
         "orderId",
         "parentId",
+        "ocaGroup",
         "orderRef",
         "clientId",
         "permId",

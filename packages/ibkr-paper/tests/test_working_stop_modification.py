@@ -186,6 +186,81 @@ async def test_stock_open_close_wire_presence_survives_decoder_defaults(wire):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "additional_stop", "other_entry", "stale_position", "filled", "replaced", "loosen"])
+async def test_linked_partial_entry_resizes_one_native_stop_without_a_cancel(change):
+    from ib_async import LimitOrder
+    from algo_trader_broker_sdk import StockOrderRequest, BrokerContractError
+    from algo_trader_broker_sdk.submission_gate import SubmissionGate
+
+    adapter = object.__new__(IBKRPaperAdapter)
+    client = adapter._client = object.__new__(IBAsyncClient)
+    contract = Contract(conId=11, secType="STK", symbol="QQQ", currency="USD")
+    entry = LimitOrder("SELL", 100, 676.93, orderId=51, permId=71, orderRef="ext-entry",
+                       account="DU1", tif="DAY", outsideRth=True)
+    trades = [SimpleNamespace(contract=contract, order=entry,
+                              orderStatus=SimpleNamespace(status="Submitted", filled=40, remaining=60))]
+    position = dict(quantity="-40", contract=dict(conId=11, secType="STK", symbol="QQQ", currency="USD"))
+    ib = SimpleNamespace(openTrades=lambda: trades, client=SimpleNamespace(clientId=40),
+        isConnected=lambda: True, reqContractDetailsAsync=AsyncMock(return_value=[SimpleNamespace(contract=contract)]),
+        ati_positions=SimpleNamespace(snapshot=lambda account: dict(complete=True, positions=[position])))
+    client.ensure_connected = AsyncMock(return_value=ib)
+    client._trade_update_handler = client._account_update_handler = None
+    client._place_order_async = AsyncMock(return_value=SimpleNamespace(order_id=89, perm_id="42",
+        status="PreSubmitted", filled=0, remaining=40, avg_fill_price=None, contract={"conId": 11}))
+    binding = dict(orderId="51", permanent="71", reference=entry.orderRef, filled=40, total=100, resizeFrom=None)
+    request = StockOrderRequest(symbol="QQQ", side="BUY", quantity=40, order_type="STP", stop_price=680.25,
+        contract_id=11, account="DU1", position_effect="CLOSE", tif="GTC", client_order_id="stp-" + "b" * 32,
+        adapter_parameters=dict(managedStockEntry=binding))
+
+    async def first():
+        if change == "other_entry":
+            entry.permId = 72
+        elif change == "additional_stop":
+            trades.append(SimpleNamespace(contract=contract, order=StopOrder("BUY", 40, 680, account="DU1"),
+                                          orderStatus=SimpleNamespace(status="Submitted")))
+
+    gate = SubmissionGate(first, lambda: None)
+    if change in ("other_entry", "additional_stop"):
+        with pytest.raises(BrokerContractError, match="Unexpected working order"):
+            await adapter.place_stock_order_guarded(request, gate)
+        assert not gate.consumed
+        client._place_order_async.assert_not_awaited()
+        return
+    await adapter.place_stock_order_guarded(request, gate)
+    stop = client._place_order_async.await_args.args[2]
+    assert gate.consumed and stop.openClose == "C" and stop.totalQuantity == 40
+    stop.orderId, stop.permId, stop.clientId, stop.openClose = 89, 42, 40, "O"
+    working = SimpleNamespace(contract=contract, order=stop, _ati_stop_open_close=(False, "O"),
+                              orderStatus=SimpleNamespace(status="PreSubmitted", filled=0, remaining=40))
+    trades[:] = [working]
+    position["quantity"] = "-100"
+    request.quantity, request.adapter_order_id = 100, "89"
+    request.adapter_parameters["managedStockEntry"].update(filled=100, resizeFrom=40)
+
+    async def second():
+        if change == "filled":
+            working.orderStatus.filled = 1
+        elif change == "replaced":
+            stop.permId = 44
+        elif change == "stale_position":
+            position["quantity"] = "-40"
+        elif change == "loosen":
+            stop.auxPrice = 680
+
+    gate = SubmissionGate(second, lambda: None)
+    if change == "none":
+        await adapter.place_stock_order_guarded(request, gate)
+        amended = client._place_order_async.await_args.args[2]
+        assert gate.consumed and client._place_order_async.await_count == 2
+        assert (amended.orderId, amended.permId, amended.totalQuantity, amended.openClose) == (89, 42, 100, "C")
+        assert stop.totalQuantity == 40 and amended.orderRef == stop.orderRef
+    else:
+        with pytest.raises((IBOrderError, BrokerContractError)):
+            await adapter.place_stock_order_guarded(request, gate)
+        assert not gate.consumed and client._place_order_async.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_stock_closing_stop_requests_outside_rth_on_native_order():
     from algo_trader_broker_sdk import StockOrderRequest
 
