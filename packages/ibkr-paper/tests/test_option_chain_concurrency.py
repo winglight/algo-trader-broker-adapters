@@ -730,3 +730,65 @@ async def test_sparse_trade_timeout_requires_independent_complete_reverse_eviden
         with pytest.raises(TimeoutError):
             await adapter.option_history(q)
     assert sent == [41, 42] and not requests(ib.wrapper) and not paced
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["success", "empty", "refusal", "changed"])
+async def test_tick_timeout_cancels_and_retries_only_the_unanswered_position(monkeypatch, session_reader, case):
+    from algo_trader_broker_adapter_ibkr_paper import options_history
+    adapter, ib, cancelled, _ = session_reader
+    monkeypatch.setattr(options_history, 'TICK_FIRST_TIMEOUT', .02)
+    monkeypatch.setattr(ib.client, 'isConnected', lambda: True)
+    monkeypatch.setattr(ib.client, 'cancelHistoricalTicks', cancelled.append, raising=False)
+    sent = []
+    query = replace(history(1), data_kind='QUOTE')
+
+    def ticks(req_id, contract, begin, end, n, kind, *_):
+        adapter._option_history_next = 0
+        sent.append((begin, n))
+        assert kind == 'BID_ASK' and not end
+        if req_id == 41:
+            if case == 'refusal':
+                ib.errorEvent.emit(req_id, 162, 'Permission denied')
+            if case == 'changed':
+                adapter._option_connection = 'different'
+            return
+        assert cancelled == [41] and 41 not in requests(ib.wrapper)
+        row = SimpleNamespace(time=timestamp(query.time_from), priceBid=1, priceAsk=2, sizeBid=3, sizeAsk=4)
+        settle_request(ib.wrapper, req_id, [] if case == 'empty' else [row, row])
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalTicks', ticks)
+    if case == 'success':
+        page = await adapter.option_history(query)
+        assert len(page.quotes) == 2 and page.next_cursor and not page.complete
+    else:
+        with pytest.raises(dict(empty=TimeoutError, refusal=BrokerContractError, changed=BrokerConnectionError)[case]):
+            await adapter.option_history(query)
+    assert sent == [('20251201-14:30:00', n) for n in ([1000,100] if case in ('success','empty') else [1000])]
+    assert cancelled == [41] and not requests(ib.wrapper)
+
+
+@pytest.mark.asyncio
+async def test_slow_native_response_does_not_block_next_contract(monkeypatch, session_reader):
+    adapter, ib, cancelled, _ = session_reader
+    monkeypatch.setattr(ib.client, 'isConnected', lambda: True)
+    monkeypatch.setattr(ib.client, 'cancelHistoricalTicks', cancelled.append, raising=False)
+    first = asyncio.Event()
+
+    def ticks(req_id, *_):
+        if req_id == 41:
+            adapter._option_history_next = 0
+            first.set()
+        else:
+            settle_request(ib.wrapper, req_id, [])
+
+    monkeypatch.setattr(ib.client, 'reqHistoricalTicks', ticks)
+    stalled = asyncio.create_task(adapter.option_history(replace(history(1), data_kind='QUOTE')))
+    try:
+        await asyncio.wait_for(first.wait(), 1)
+        await asyncio.wait_for(adapter.option_history(replace(history(2), data_kind='TRADE')), 1)
+        assert not stalled.done()
+    finally:
+        stalled.cancel()
+        await asyncio.gather(stalled, return_exceptions=True)
+    assert cancelled == [41] and not requests(ib.wrapper)

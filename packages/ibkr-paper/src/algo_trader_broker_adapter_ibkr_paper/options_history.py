@@ -21,11 +21,13 @@ BAR_SIZES = {**{f"{n}Min": f"{n} min" + ("s" if n != 1 else "") for n in (1, 2, 
 SESSION_VOLUME_TIMEOUT = 3.25
 SESSION_RECOVERY_TIMEOUT = 1.75
 SPARSE_TICK_TIMEOUT = 2.25
+TICK_FIRST_TIMEOUT = 3.5
+TICK_RECOVERY_TIMEOUT = 4.0
 LOG = logging.getLogger(__name__)
 
 
 class _TickWaitExpired(TimeoutError):
-    """Only a wait on an unanswered historical tick request can be reversed."""
+    """Only a wait on an unanswered historical tick request can be retried."""
 
 
 def wire(at):
@@ -58,14 +60,22 @@ def sparse_session(request, start, end):
 
 
 async def native_page(adapter, ib, contract, request, start, end, *, rth=False, backwards=False,
-                      exact_window=False):
+                      exact_window=False, small_page=False):
     from ib_async.wrapper import RequestError
     # IB's small-bar pacing rules apply to bars <=30s. Session bars have
     # their own connection-wide bound and still use the client's send queue.
+    loop = asyncio.get_running_loop()
+    queued = loop.time()
+    generation = adapter._option_connection
     if not rth:
-        loop = asyncio.get_running_loop()
-        await asyncio.sleep(max(0, adapter._option_history_next - loop.time()))
-        adapter._option_history_next = loop.time() + 1
+        async with adapter._option_history_lock:
+            await asyncio.sleep(max(0, adapter._option_history_next - loop.time()))
+            if generation != adapter._option_connection:
+                raise BrokerConnectionError("Option history connection changed while queued")
+            adapter._option_history_next = loop.time() + 1
+    dispatched = loop.time()
+    count = 100 if small_page else 1000
+    outcome = 'interrupted'
     req_id = ib.client.getReqId()
     future = start_request(ib.wrapper, req_id, contract)
     errors = []
@@ -85,7 +95,7 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
             ib.client.reqHistoricalTicks(req_id, contract, "", end.strftime("%Y%m%d-%H:%M:%S"),
                                          1000, "TRADES", True, False, [])
         else:
-            ib.client.reqHistoricalTicks(req_id, contract, start.strftime("%Y%m%d-%H:%M:%S"), "", 1000,
+            ib.client.reqHistoricalTicks(req_id, contract, start.strftime("%Y%m%d-%H:%M:%S"), "", count,
                 "BID_ASK" if request.data_kind == "QUOTE" else "TRADES", False, False, [])
         def no_data():
             return bool(errors) and all(code == 162 and "hmds query returned no data:" in message.lower()
@@ -96,14 +106,17 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
                 timeout = min(SESSION_RECOVERY_TIMEOUT if exact_window else SESSION_VOLUME_TIMEOUT, timeout)
             elif request.data_kind == 'TRADE' and sparse_session(request, start, end):
                 timeout = min(SPARSE_TICK_TIMEOUT, timeout)
+            elif request.data_kind != 'BAR':
+                timeout = min(TICK_RECOVERY_TIMEOUT if small_page else TICK_FIRST_TIMEOUT, timeout)
             # Keep the native registration until cleanup can cancel the bar request.
             rows = await asyncio.wait_for(asyncio.shield(future), timeout)
         except TimeoutError as exc:
+            outcome = 'timeout'
             check(not errors, f"IB option history failed: {errors[0][0]}" if errors else "Invalid history response")
             if future.done():
                 raise  # A socket failure is not a silent native wait.
             if not rth:
-                if request.data_kind == 'TRADE' and sparse_session(request, start, end):
+                if request.data_kind != 'BAR' and not small_page and not backwards:
                     raise _TickWaitExpired from exc
                 raise
             raise BrokerConnectionError('IBKR did not complete the session volume read.',
@@ -120,12 +133,20 @@ async def native_page(adapter, ib, contract, request, start, end, *, rth=False, 
             return []
         check(not errors, f"IB option history failed: {errors[0][0]}" if errors else "Invalid history response")
         check(len(rows) <= 100000, "Narrow the IB history query: native batch exceeded bound")
+        outcome = len(rows)
         return rows
     finally:
         ib.errorEvent -= error
         try:
-            if request.data_kind == "BAR" and request_future(ib.wrapper, req_id) is not None:
-                ib.client.cancelHistoricalData(req_id)
+            if request.data_kind != "BAR":
+                LOG.info("IB option tick symbol=%s kind=%s count=%d backwards=%s queue_ms=%d native_ms=%d result=%s codes=%s",
+                         contract.symbol, request.data_kind, count, backwards, round((dispatched-queued)*1000),
+                         round((loop.time()-dispatched)*1000), outcome, [code for code, _ in errors])
+            if request_future(ib.wrapper, req_id) is future and not future.done():
+                if request.data_kind == "BAR":
+                    ib.client.cancelHistoricalData(req_id)
+                elif getattr(ib.client, "cancelHistoricalTicks", None) and ib.client.isConnected():
+                    ib.client.cancelHistoricalTicks(req_id)
         finally:
             finish_request(ib.wrapper, req_id)
 
@@ -221,7 +242,10 @@ async def read_history(adapter, request):
     rth = session_bars(request, start, end)
 
     async def read(ib, bound):
-        async with (adapter._option_session_bar_slots if rth else adapter._option_history_lock):
+        generation = adapter._option_connection
+        async with (adapter._option_session_bar_slots if rth else adapter._option_history_slots):
+            if generation != adapter._option_connection:
+                raise BrokerConnectionError("Option history connection changed while queued")
             contracts = adapter._option_bound_contracts(request)
             if request.cursor is None:
                 index, position, pending = 0, start, ()
@@ -243,7 +267,18 @@ async def read_history(adapter, request):
                     try:
                         rows = await native_page(adapter, ib, contract, request, position, chunk_end)
                     except _TickWaitExpired as exc:
-                        stalled, rows = exc, []
+                        if request.data_kind == 'TRADE' and sparse_session(request, start, end):
+                            stalled, rows = exc, []
+                        else:
+                            # Retry the same forward position with a shorter page. The
+                            # cursor still advances only past the last complete second.
+                            # Do not convert timeouts, refusals or stale scopes to gaps.
+                            if generation != adapter._option_connection:
+                                raise BrokerConnectionError("Option history connection changed during recovery")
+                            rows = await native_page(adapter, ib, contract, request, position, chunk_end,
+                                                     small_page=True)
+                            if not rows:
+                                raise exc
                 if not rows and request.data_kind == 'TRADE' and sparse_session(request, start, end):
                     # Only a sparse first page can use the reverse probe.
                     # A full 1000-tick page might cut off earlier trades, so

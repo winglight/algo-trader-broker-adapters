@@ -183,7 +183,9 @@ class IBOptionReads:
         self._option_expiry_listings = OrderedDict()
         self._option_expiry_listing_keys = WeakValueDictionary()
         self._option_history_pages = OrderedDict()
+        # Serialize dispatch spacing, not the wait for a native response.
         self._option_history_lock = asyncio.Lock()
+        self._option_history_slots = asyncio.Semaphore(4)
         self._option_session_bar_slots = asyncio.Semaphore(8)
         from .options_volume_connection import OptionVolumeConnection
         self._option_volume_connection = OptionVolumeConnection()
