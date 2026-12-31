@@ -2733,7 +2733,12 @@ class IBAsyncClient:
         except IBMarketDataError:
             raise
         except IBConnectionError as exc:
-            raise IBMarketDataError("Failed to qualify contract: IB connection lost") from exc
+            # Keep the transport classification across Runner's serialized
+            # stream error boundary. Ambiguous contracts still wait for input.
+            raise IBMarketDataError(
+                "Failed to qualify contract: IB connection lost",
+                details={"recovery": "RECONNECT_STREAM"},
+            ) from exc
         except Exception as exc:  # pragma: no cover - network failure
             raise IBMarketDataError("Failed to qualify contract") from exc
 

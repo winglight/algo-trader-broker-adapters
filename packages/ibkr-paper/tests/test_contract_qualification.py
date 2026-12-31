@@ -87,3 +87,17 @@ async def test_native_ib_async_unresolved_contract_keeps_requested_identity(ambi
     records = [r for r in caplog.records if r.message == "Failed to request real-time price stream from IB"]
     assert records[-1].contract["symbol"] == "MNQ"
     assert isinstance(records[-1].exc_info[1], IBMarketDataError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_stream_qualification_retries_only_transport_loss(disconnect):
+    from algo_trader_broker_adapter_ibkr_paper.exceptions import IBConnectionError
+    from algo_trader_broker_sdk.errors import is_transport_failure
+
+    client, ib = make_client([None])
+    if disconnect:
+        ib.qualifyContractsAsync.side_effect = IBConnectionError("lost during qualification")
+    with pytest.raises(BrokerError) as failure:
+        await client.qualify_contract(Future(symbol="MNQ", exchange="CME"))
+    assert is_transport_failure(failure.value) is disconnect
