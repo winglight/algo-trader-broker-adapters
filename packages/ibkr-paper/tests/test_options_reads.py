@@ -1183,3 +1183,30 @@ async def test_directory_uses_bounded_strike_pairs_and_reuses_native_hours(monke
     assert len(calls) == 50
     assert batch.results[0].status == 'AMBIGUOUS' and batch.results[-1].status == 'NOT_FOUND'
     assert all(r.status == 'EXACT' for r in batch.results[1:-1])
+
+
+@pytest.mark.parametrize('zone', [None, '', '   ', 'EST', 'Invalid/Zone'])
+def test_calendar_missing_exchange_timezone_keeps_redacted_diagnostics(zone):
+    from algo_trader_broker_adapter_ibkr_paper.options_calendar import session
+
+    contract = SimpleNamespace(conId=321, exchange='SMART', account='private')
+    detail = SimpleNamespace(contract=contract, timeZoneId=zone, liquidHours='20261225:CLOSED')
+    with pytest.raises(BrokerContractError) as caught:
+        session(SimpleNamespace(canonical_id='opt_'+'a'*64), detail, SimpleNamespace(trade_date='2026-12-25'))
+    assert caught.value.details == dict(calendar_reason='OPTION_CALENDAR_TIMEZONE_UNAVAILABLE',
+        native_timezone=zone, native_contract=321, exchange='SMART', trade_date='2026-12-25')
+
+
+@pytest.mark.parametrize('day,hours,close', [
+    ('2026-12-25', 'CLOSED', None),
+    ('2026-11-27', '0930-1300', '2026-11-27T18:00:00Z'),
+    ('2026-03-06', '0930-1600', '2026-03-06T21:00:00Z'),
+    ('2026-03-09', '0930-1600', '2026-03-09T20:00:00Z'),
+])
+def test_calendar_toronto_canonical_zone_and_link_keep_dated_native_hours(day, hours, close):
+    from algo_trader_broker_adapter_ibkr_paper.options_calendar import session
+
+    for zone in ['Canada/Eastern', 'America/Toronto']:
+        detail = SimpleNamespace(timeZoneId=zone, liquidHours=day.replace('-', '')+':'+hours)
+        actual = session(SimpleNamespace(canonical_id='opt_'+'b'*64), detail, SimpleNamespace(trade_date=day))
+        assert actual.session_close_at == close and actual.is_trading_day == (close is not None)

@@ -20,7 +20,7 @@ NEW_YORK = ZoneInfo("America/New_York")
 CHICAGO = ZoneInfo("America/Chicago")
 SESSION_ZONES = {
     "US/Eastern": NEW_YORK, "America/New_York": NEW_YORK, "EST5EDT": NEW_YORK,
-    "Canada/Eastern": ZoneInfo("Canada/Eastern"),
+    "Canada/Eastern": ZoneInfo("Canada/Eastern"), "America/Toronto": ZoneInfo("America/Toronto"),
     "US/Central": CHICAGO, "America/Chicago": CHICAGO, "CST6CDT": CHICAGO,
 }
 # Match the equity-option early session supported by the workbench. Restrict
@@ -62,10 +62,15 @@ def format_boundary(value):
 
 
 def session(binding, detail, request):
-    zone = SESSION_ZONES.get((detail.timeZoneId or "").strip())
+    raw_zone = getattr(detail, "timeZoneId", None)
+    zone = SESSION_ZONES.get(raw_zone.strip()) if isinstance(raw_zone, str) else None
     if zone is None:
+        contract = getattr(detail, "contract", None)
         raise BrokerContractError("IB option calendar did not supply a supported explicit exchange timezone",
-                                  details={"calendar_reason": "OPTION_CALENDAR_TIMEZONE_UNAVAILABLE"})
+            details={"calendar_reason": "OPTION_CALENDAR_TIMEZONE_UNAVAILABLE",
+                     "native_timezone": raw_zone[:80] if isinstance(raw_zone, str) else None,
+                     "native_contract": getattr(contract, "conId", None),
+                     "exchange": getattr(contract, "exchange", None), "trade_date": request.trade_date})
     key = request.trade_date.replace("-", "")
     rows = [row for row in detail.liquidHours.split(";") if row.startswith(key + ":")]
     if not rows:
@@ -116,12 +121,13 @@ async def read_calendar(adapter, request):
             if (known is not None and known.canonical_id == binding.canonical_id
                     and timedelta() <= now - observed < timedelta(seconds=30)
                     and (current is None or timestamp(current[1]) < observed)
-                    and detail.timeZoneId and detail.tradingHours
+                    and (detail.timeZoneId or "").strip() in SESSION_ZONES and detail.tradingHours
                     and any(row.startswith(day) for row in (detail.liquidHours or "").split(";"))):
                 current = cache[key] = detail, binding.qualified_at, observed + timedelta(minutes=5)
                 if len(cache) > 2048:
                     cache.pop(next(iter(cache)))
-            if current is not None and now + timedelta(seconds=20) < current[2]:
+            if (current is not None and now + timedelta(seconds=20) < current[2]
+                    and any(row.startswith(day) for row in (current[0].liquidHours or "").split(";"))):
                 return current
 
             async def fetch():
@@ -129,7 +135,10 @@ async def read_calendar(adapter, request):
                 check(len(details) == 1 and details[0].contract == contract, "IB calendar contract changed")
                 observed = now_wire()
                 result = details[0], observed, timestamp(observed) + timedelta(minutes=5)
-                cache[key] = result
+                # Do not pin absent/unsupported metadata for the lifetime of
+                # an otherwise valid native observation after source recovery.
+                if (details[0].timeZoneId or "").strip() in SESSION_ZONES:
+                    cache[key] = result
                 if len(cache) > 2048:
                     cache.pop(next(iter(cache)))
                 return result
