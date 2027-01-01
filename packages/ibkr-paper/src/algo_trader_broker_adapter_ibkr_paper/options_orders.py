@@ -23,6 +23,7 @@ from algo_trader_broker_sdk.submission_gate import order_fingerprint
 
 from .options_account_native import observe_callbacks, raw_bytes, raw_value
 from .options_reads import contract_from_details, now_wire
+from .order_sequence import reserve_order_turn
 
 log = logging.getLogger(__name__)
 
@@ -285,83 +286,85 @@ class IBOptionOrders:
                 return detail.contract
 
             contracts = await asyncio.gather(*(current_contract(leg.binding) for leg in request.legs))
-            contract, order = build_order(request, contracts, bound.native_account_ref,
-                ib.client.clientId, ib.client.getReqId(), gate.option_shape)
-            prepared = raw_bytes(preparation(request, contract, order))
-            records, ready = [], asyncio.Event()
-
-            def current():
-                check(self._option_account_binding == bound and self._option_event_binding == bound
-                    and self._option_evidence_handler is sink and ib.isConnected()
-                    and self._option_events is stream and stream.failure is None and not stream.closed
-                    and self._client.connection_state_snapshot().get("connected_since") == self._option_connection
-                    and ib.client.clientId == ib.wrapper.clientId == order.clientId
-                    and bound.native_account_ref in ib.managedAccounts()
-                    and datetime.now(timezone.utc) < timestamp(request.valid_until)
-                    and raw_bytes(preparation(request, contract, order)) == prepared,
-                    "IB connection or prepared payload changed before native send")
-
-            def opened(order_id, native_contract, native_order, state):
-                if order_id == order.orderId and native_order.clientId == order.clientId:
-                    records.append(dict(kind="openOrder", order_id=order_id, contract=raw_value(native_contract),
-                        order=raw_value(native_order), state=raw_value(state), observed_at=now_wire()))
-                    if native_order.permId > 0 and state.status in _NATIVE_STATES:
-                        ready.set()
-
-            def status_changed(trade):
-                # ib_async can deliver PendingSubmit in openOrder and the
-                # actual acknowledgement only via orderStatus. Match the
-                # permanent ID against the native trade, never a local draft.
-                state, native = trade.orderStatus, trade.order
-                if (state.status in _NATIVE_STATES and state.permId > 0
-                        and state.permId == native.permId
-                        and state.clientId == native.clientId == order.clientId
-                        and state.orderId == native.orderId == order.orderId
-                        and native.account == bound.native_account_ref
-                        and native.orderRef == request.client_order_id):
-                    records.append(dict(kind="orderStatus", order_id=state.orderId,
-                        contract=raw_value(trade.contract), order=raw_value(native),
-                        state=raw_value(state), observed_at=now_wire()))
-                    ready.set()
-
-            def error(req_id, code, message, *args):
-                if req_id == order.orderId:
-                    records.append(dict(kind="error", order_id=req_id, code=code, message=message, observed_at=now_wire()))
-                    if code == 201:
-                        ready.set()
-
             await wait_transport(ib.client, request)
             await gate.prepare()
-            current()
-            await gate.record_native(prepared)
-            await wait_transport(ib.client, request)
-            current()
-            ib.errorEvent += error
-            ib.orderStatusEvent += status_changed
-            try:
-                with observe_callbacks(ib.wrapper, {"openOrder": opened}):
-                    gate.consume()
-                    # No await/reconnect helper is permitted between the final
-                    # gate and this synchronous native send.
-                    ib.placeOrder(contract, order)
-                    log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f',
-                             request.command_id, now_wire(), (perf_counter()-entered)*1000)
-                    try:
-                        # A warning or PendingSubmit is not a receipt. Keep
-                        # observing this one send, never repeat placeOrder.
-                        await asyncio.wait_for(ready.wait(), 6.0)
-                    except asyncio.TimeoutError:
-                        pass
-            except Exception as exc:
-                raise BrokerOrderError("IB option outcome is unknown; reconcile without resending",
-                                       code="broker_order_outcome_unknown") from exc
-            finally:
-                ib.orderStatusEvent -= status_changed
-                ib.errorEvent -= error
-                if gate.consumed:
-                    await sink(OptionRawEvent(bound.scope, "IB_OPTION_SUBMISSION", raw_bytes(dict(
-                        preparation=prepared.decode(), observations=records, observed_at=now_wire())), request.client_order_id))
-            return acknowledgement(request, order, records)
+            async with reserve_order_turn(ib) as release_turn:
+                contract, order = build_order(request, contracts, bound.native_account_ref,
+                    ib.client.clientId, ib.client.getReqId(), gate.option_shape)
+                prepared = raw_bytes(preparation(request, contract, order))
+                records, ready = [], asyncio.Event()
+
+                def current():
+                    check(self._option_account_binding == bound and self._option_event_binding == bound
+                        and self._option_evidence_handler is sink and ib.isConnected()
+                        and self._option_events is stream and stream.failure is None and not stream.closed
+                        and self._client.connection_state_snapshot().get("connected_since") == self._option_connection
+                        and ib.client.clientId == ib.wrapper.clientId == order.clientId
+                        and bound.native_account_ref in ib.managedAccounts()
+                        and datetime.now(timezone.utc) < timestamp(request.valid_until)
+                        and raw_bytes(preparation(request, contract, order)) == prepared,
+                        "IB connection or prepared payload changed before native send")
+
+                def opened(order_id, native_contract, native_order, state):
+                    if order_id == order.orderId and native_order.clientId == order.clientId:
+                        records.append(dict(kind="openOrder", order_id=order_id, contract=raw_value(native_contract),
+                            order=raw_value(native_order), state=raw_value(state), observed_at=now_wire()))
+                        if native_order.permId > 0 and state.status in _NATIVE_STATES:
+                            ready.set()
+
+                def status_changed(trade):
+                    # ib_async can deliver PendingSubmit in openOrder and the
+                    # actual acknowledgement only via orderStatus. Match the
+                    # permanent ID against the native trade, never a local draft.
+                    state, native = trade.orderStatus, trade.order
+                    if (state.status in _NATIVE_STATES and state.permId > 0
+                            and state.permId == native.permId
+                            and state.clientId == native.clientId == order.clientId
+                            and state.orderId == native.orderId == order.orderId
+                            and native.account == bound.native_account_ref
+                            and native.orderRef == request.client_order_id):
+                        records.append(dict(kind="orderStatus", order_id=state.orderId,
+                            contract=raw_value(trade.contract), order=raw_value(native),
+                            state=raw_value(state), observed_at=now_wire()))
+                        ready.set()
+
+                def error(req_id, code, message, *args):
+                    if req_id == order.orderId:
+                        records.append(dict(kind="error", order_id=req_id, code=code, message=message, observed_at=now_wire()))
+                        if code in (103, 201):
+                            ready.set()
+
+                current()
+                await gate.record_native(prepared)
+                await wait_transport(ib.client, request)
+                current()
+                ib.errorEvent += error
+                ib.orderStatusEvent += status_changed
+                try:
+                    with observe_callbacks(ib.wrapper, {"openOrder": opened}):
+                        gate.consume()
+                        # No await/reconnect helper is permitted between the final
+                        # gate and this synchronous native send.
+                        ib.placeOrder(contract, order)
+                        release_turn()
+                        log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f',
+                                 request.command_id, now_wire(), (perf_counter()-entered)*1000)
+                        try:
+                            # A warning or PendingSubmit is not a receipt. Keep
+                            # observing this one send, never repeat placeOrder.
+                            await asyncio.wait_for(ready.wait(), 6.0)
+                        except asyncio.TimeoutError:
+                            pass
+                except Exception as exc:
+                    raise BrokerOrderError("IB option outcome is unknown; reconcile without resending",
+                                           code="broker_order_outcome_unknown") from exc
+                finally:
+                    ib.orderStatusEvent -= status_changed
+                    ib.errorEvent -= error
+                    if gate.consumed:
+                        await sink(OptionRawEvent(bound.scope, "IB_OPTION_SUBMISSION", raw_bytes(dict(
+                            preparation=prepared.decode(), observations=records, observed_at=now_wire())), request.client_order_id))
+                return acknowledgement(request, order, records)
 
         return await self._option_read(request, send, physical=True)
 
@@ -410,6 +413,13 @@ def _repeated_close_echo(request, prepared, records, index):
 
 def acknowledgement(request, prepared_order, records):
     parent, status = None, "SUBMISSION_UNKNOWN"
+    duplicate = any(record["kind"] == "error" and record["code"] == 103 for record in records)
+    if duplicate:
+        # Never attach the earlier order with the same numeric API ID. Only
+        # an unambiguous error for this exact prepared send is a rejection.
+        check(all(row["kind"] == "error" and row.get("order_id") == prepared_order.orderId for row in records),
+              "IB duplicate order ID conflicts with another observed outcome")
+        status = "REJECTED"
     for index, record in enumerate(records):
         if record["kind"] == "error":
             if record["code"] == 201:
@@ -444,4 +454,4 @@ def acknowledgement(request, prepared_order, records):
     # callbacks are reconciled by the separate event source.
     return OptionOrderState(request.command_id, request.client_order_id, parent, status, request.groups, 0, request.groups,
         tuple(OptionLegOrderState(leg.leg_id, leg.binding.canonical_id, None, 0, request.groups * leg.ratio) for leg in request.legs),
-        False, now_wire())
+        False, now_wire(), rejection_reason="IB 103: Duplicate order ID / 券商拒绝重复订单编号" if duplicate else None)

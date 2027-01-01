@@ -13,6 +13,7 @@ from algo_trader_broker_sdk.options import (
 )
 
 from .options_account_native import account_values, base_currency_summary, observe_callbacks, raw_bytes, raw_value
+from .order_sequence import wait_for_order_turn
 from .options_orders import build_order, matches_open_close, wait_transport
 from .options_reads import now_wire
 
@@ -61,6 +62,8 @@ async def preview_order(adapter, request):
                       and timedelta(0) <= datetime.now(timezone.utc) - timestamp(cached[0].qualified_at) < timedelta(days=1),
                       "IB preview requires current exact contract bindings")
                 contracts.append(cached[2].contract)
+            await wait_transport(ib.client, request)
+            await wait_for_order_turn(ib)
             contract, order = build_order(request, contracts, bound.native_account_ref,
                 ib.client.clientId, ib.client.getReqId(), None, preview=True)
             # A preview gets its own native request ID and can never turn into
@@ -77,7 +80,6 @@ async def preview_order(adapter, request):
                     detail = str(message).replace(bound.native_account_ref, '[account]')[:1000]
                     errors.append(f"IB preview rejected: {code}: {detail}")
                     ready.set()
-            await wait_transport(ib.client, request)
             connection = adapter._client.connection_state_snapshot()
             check(adapter._option_account_binding == bound and connection.get("connected")
                   and connection.get("connected_since") == adapter._option_connection

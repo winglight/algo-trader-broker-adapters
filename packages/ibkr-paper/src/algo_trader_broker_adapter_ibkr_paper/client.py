@@ -21,6 +21,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, T
 
 from concurrent.futures import ThreadPoolExecutor
 from ib_async import IB, StartupFetch
+from .order_sequence import wait_for_order_turn
 from .early_orders import (
     explicit_early_fields,
     install_explicit_order_encoding,
@@ -2785,6 +2786,9 @@ class IBAsyncClient:
             exact = await validate_close(ib, contract, order)
         if submission_gate is not None:
             await submission_gate.prepare()
+        if not order.orderId:
+            await wait_for_order_turn(ib)
+        if submission_gate is not None:
             if not ib.isConnected():
                 submission_gate.cancel()
                 raise IBConnectionError("IB disconnected before guarded submission")
