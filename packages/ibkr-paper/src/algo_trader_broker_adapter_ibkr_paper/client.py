@@ -21,7 +21,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, T
 
 from concurrent.futures import ThreadPoolExecutor
 from ib_async import IB, StartupFetch
-from .order_sequence import wait_for_order_turn
+from .order_sequence import track_order_ids, wait_for_order_turn
 from .early_orders import (
     explicit_early_fields,
     install_explicit_order_encoding,
@@ -330,6 +330,7 @@ def _ib_with_stop_session_readback() -> IB:
 
     wrapper.openOrder = receive_open_order
     wrapper.completedOrder = receive_completed_order
+    track_order_ids(ib)
     return ib
 
 

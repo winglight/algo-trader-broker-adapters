@@ -23,7 +23,7 @@ from algo_trader_broker_sdk.submission_gate import order_fingerprint
 
 from .options_account_native import observe_callbacks, raw_bytes, raw_value
 from .options_reads import contract_from_details, now_wire
-from .order_sequence import reserve_order_turn
+from .order_sequence import reserve_order_turn, track_order_ids
 
 log = logging.getLogger(__name__)
 
@@ -289,12 +289,16 @@ class IBOptionOrders:
             await wait_transport(ib.client, request)
             await gate.prepare()
             async with reserve_order_turn(ib) as release_turn:
+                ids = track_order_ids(ib)
+                remaining = (timestamp(request.valid_until) - datetime.now(timezone.utc)).total_seconds()
+                broker_next = await ids.sync(min(2.0, remaining))
                 contract, order = build_order(request, contracts, bound.native_account_ref,
                     ib.client.clientId, ib.client.getReqId(), gate.option_shape)
                 prepared = raw_bytes(preparation(request, contract, order))
                 records, ready = [], asyncio.Event()
 
                 def current():
+                    ids.verify(order.orderId)
                     check(self._option_account_binding == bound and self._option_event_binding == bound
                         and self._option_evidence_handler is sink and ib.isConnected()
                         and self._option_events is stream and stream.failure is None and not stream.closed
@@ -338,6 +342,8 @@ class IBOptionOrders:
                 await gate.record_native(prepared)
                 await wait_transport(ib.client, request)
                 current()
+                id_evidence = dict(broker_next=broker_next, minimum=ids.minimum, source=ids.source,
+                                   assigned=order.orderId, checked_at=now_wire())
                 ib.errorEvent += error
                 ib.orderStatusEvent += status_changed
                 try:
@@ -347,8 +353,10 @@ class IBOptionOrders:
                         # gate and this synchronous native send.
                         ib.placeOrder(contract, order)
                         release_turn()
-                        log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f',
-                                 request.command_id, now_wire(), (perf_counter()-entered)*1000)
+                        log.info('IB option socket send command=%s sent_at=%s adapter_ms=%.1f '
+                                 'client=%s id=%s broker_next=%s minimum=%s source=%s',
+                                 request.command_id, now_wire(), (perf_counter()-entered)*1000,
+                                 order.clientId, order.orderId, broker_next, id_evidence['minimum'], id_evidence['source'])
                         try:
                             # A warning or PendingSubmit is not a receipt. Keep
                             # observing this one send, never repeat placeOrder.
@@ -363,7 +371,8 @@ class IBOptionOrders:
                     ib.errorEvent -= error
                     if gate.consumed:
                         await sink(OptionRawEvent(bound.scope, "IB_OPTION_SUBMISSION", raw_bytes(dict(
-                            preparation=prepared.decode(), observations=records, observed_at=now_wire())), request.client_order_id))
+                            preparation=prepared.decode(), order_id_evidence=id_evidence,
+                            observations=records, observed_at=now_wire())), request.client_order_id))
                 return acknowledgement(request, order, records)
 
         return await self._option_read(request, send, physical=True)

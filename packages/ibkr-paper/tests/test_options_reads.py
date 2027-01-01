@@ -19,7 +19,7 @@ from ib_async import IB, ContractDetails, Option, OptionChain, Stock, Order, Ord
 from algo_trader_broker_adapter_ibkr_paper import IBKRPaperAdapter, options_reads
 from algo_trader_broker_adapter_ibkr_paper.client import IBAsyncClient
 from algo_trader_broker_adapter_ibkr_paper.settings import IBGatewaySettings
-from algo_trader_broker_sdk import BrokerCapabilityError, BrokerContractError, SubmissionGate
+from algo_trader_broker_sdk import BrokerCapabilityError, BrokerContractError, BrokerOrderError, SubmissionGate
 from algo_trader_broker_sdk.options_capabilities import require_options_extension
 from algo_trader_broker_sdk.options import (
     BrokerOptionBinding, OptionContractQuery, OptionQuote, OptionScope, OptionVerifiedAccount, QualificationRequest,
@@ -805,6 +805,7 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
     ib.client.connState = ib.client.CONNECTED
     ib.client._serverVersion = ib.client.MaxClientVersion
     ib.client.clientId = ib.wrapper.clientId = 40
+    monkeypatch.setattr(ib.client, "reqIds", lambda _: ib.wrapper.nextValidId(1000))
     assert await adapter.option_certification_context(scope) == ib.client.MaxClientVersion
 
     def message_id(raw):
@@ -937,6 +938,17 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
                     await adapter.submit_option_order_guarded(changed, denied)
                 assert not denied.consumed
                 adapter._option_catalog.pop(old_binding.broker_contract_id)
+            if not gate_factory and not combo:
+                async def advance_during_commit(payload):
+                    # A new broker floor can arrive while the local send lock
+                    # is held. Never rewrite or send this durable preparation.
+                    ib.wrapper.nextValidId(json.loads(payload)["order_id"] + 1)
+
+                stale = SubmissionGate(validate, lambda: None, retain_native=advance_during_commit, option_shape=shape)
+                with pytest.raises(BrokerOrderError, match="no longer valid"):
+                    await adapter.submit_option_order_guarded(request, stale)
+                assert not stale.consumed and not sockets
+                assert not any(event.source == 'IB_OPTION_SUBMISSION' for event in evidence)
             result = await adapter.submit_option_order_guarded(request, gate)
             if not gate_factory:
                 assert request.legs[0].binding.qualified_at == old_binding.qualified_at
@@ -1030,7 +1042,12 @@ async def submission_flow(adapter, ib, scope, monkeypatch, *, gate_factory=None,
         frame = json.loads(detail.raw_payload)
         assert detail.delivery == 'PUSH' and frame["order"]["permId"] == int(detail_id)
         assert frame["state"]["status"] == "Cancelled"
-        assert sum(event.source == "IB_OPTION_SUBMISSION" for event in evidence) == 2
+        submissions = [json.loads(event.raw_payload) for event in evidence if event.source == "IB_OPTION_SUBMISSION"]
+        assert len(submissions) == 2
+        for item in submissions:
+            ids = item["order_id_evidence"]
+            assert ids["assigned"] == json.loads(item["preparation"])["order_id"]
+            assert ids["assigned"] >= ids["minimum"] >= ids["broker_next"] == 1000
         async def resolve(native_id, symbol):
             from algo_trader_broker_sdk.options import QualificationResult
             binding, contract, _ = adapter._option_catalog[native_id]
