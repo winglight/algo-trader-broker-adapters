@@ -73,3 +73,18 @@ async def test_runner_history_distinguishes_empty_from_failed_or_interrupted_rea
             await call
         cancel.assert_called_once_with(303)
     await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("identity", [{}, {"conId": 123}, {"lastTradeDateOrContractMonth": "202612"},
+                                     {"localSymbol": "MNQZ6", "conId": 123}])
+def test_research_future_never_infers_trading_contract(identity):
+    from algo_trader_broker_adapter_ibkr_paper.adapter import IBKRPaperAdapter
+
+    adapter = object.__new__(IBKRPaperAdapter)
+    request = dict(symbol="MNQ", secType="FUT", exchange="CME", currency="USD", includeExpired=True)
+    contract = adapter._research_contract({**request, **identity})
+    assert contract.secType == "FUT" and contract.symbol == "MNQ" and contract.includeExpired
+    assert contract.conId == identity.get("conId", 0)
+    assert contract.lastTradeDateOrContractMonth == identity.get("lastTradeDateOrContractMonth", "")
+    assert contract.localSymbol == identity.get("localSymbol", "")
+    assert adapter._build_contract(request).lastTradeDateOrContractMonth

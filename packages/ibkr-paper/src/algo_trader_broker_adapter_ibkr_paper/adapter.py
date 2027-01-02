@@ -682,11 +682,21 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
             )
         return await self._client.request_contract_details(qualified)
 
+    def _research_contract(self, contract: Mapping[str, Any]):
+        """Preserve historical lookup identity without trading front-month defaults."""
+        if contract.get("secType") == "FUT":
+            from ib_async import Future
+
+            # Runner has validated the read-only IB fields. An omitted expiry
+            # requests the catalog, or exactly the supplied conId/localSymbol.
+            return Future(**{k: v for k, v in contract.items() if k != "secType" and v is not None})
+        return self._build_contract(contract)
+
     async def research_history_contracts(self, contract: Mapping[str, Any]):
         from .client import _contract_details_to_dict
         from .research_history import contracts
 
-        native = self._build_contract(contract)
+        native = self._research_contract(contract)
         async def on_connection(ib):
             return [_contract_details_to_dict(row) for row in await contracts(ib, native, self._qualification_timeout)]
 
@@ -697,7 +707,7 @@ class IBKRPaperAdapter(IBOptionReads, IBOptionOrders):
         from .client import _build_historical_bar, _coerce_ib_datetime
         from .research_history import bars
 
-        native = self._build_contract(contract)
+        native = self._research_contract(contract)
         async def on_connection(ib):
             rows = await bars(ib, native, end=_coerce_ib_datetime(end), duration=duration, bar_size=bar_size,
                               what_to_show=what_to_show, use_rth=use_rth,
